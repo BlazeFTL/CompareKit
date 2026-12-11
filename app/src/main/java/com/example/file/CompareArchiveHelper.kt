@@ -36,6 +36,10 @@ object CompareArchiveHelper {
 
         return try {
             ZipFile(file).use { zip ->
+                // A real APK (obfuscated res/a/..., res/b/... folders are very common) is never a compare archive.
+                if (zip.getEntry("AndroidManifest.xml") != null || zip.getEntry("classes.dex") != null) {
+                    return@use false
+                }
                 var hasA = false
                 var hasB = false
                 var hasStock = false

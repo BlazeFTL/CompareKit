@@ -26,7 +26,8 @@ data class DexMethodData(
     val registersCount: Int = 0,
     val instructions: List<String> = emptyList(),
     val codeOff: Int = 0,
-    val annotations: List<DexAnnotationData> = emptyList()
+    val annotations: List<DexAnnotationData> = emptyList(),
+    val paramAnnotations: List<List<DexAnnotationData>> = emptyList()
 )
 
 data class DexClass(
@@ -88,10 +89,11 @@ fun formatAccessFlags(flags: Int, isClass: Boolean = false, isMethod: Boolean = 
     if (flags and 0x0800 != 0 && isMethod) list.add("strictfp")
     if (flags and 0x1000 != 0) list.add("synthetic")
     if (flags and 0x2000 != 0 && isClass) list.add("annotation")
-    if (flags and 0x4000 != 0 && isClass) list.add("enum")
+    if (flags and 0x4000 != 0 && !isMethod) list.add("enum")
     if (isMethod && (methodName == "<init>" || methodName == "<clinit>")) {
         list.add("constructor")
     }
+    if (isMethod && flags and 0x20000 != 0) list.add("declared-synchronized")
     return list.joinToString(" ")
 }
 
@@ -168,6 +170,39 @@ fun formatLiteralLong(v: Long): String {
     } else {
         "0x${java.lang.Long.toHexString(v)}L"
     }
+}
+
+/** Escapes one char the way baksmali does (printable ASCII as-is, everything else \uXXXX). */
+fun escapeSmaliChar(sb: StringBuilder, c: Char) {
+    if (c >= ' ' && c < '\u007f') {
+        if (c == '\'' || c == '"' || c == '\\') sb.append('\\')
+        sb.append(c)
+        return
+    }
+    when (c) {
+        '\n' -> sb.append("\\n")
+        '\r' -> sb.append("\\r")
+        '\t' -> sb.append("\\t")
+        '\b' -> sb.append("\\b")
+        '\u000c' -> sb.append("\\f")
+        else -> {
+            sb.append("\\u")
+            val hex = Integer.toHexString(c.code)
+            for (i in hex.length until 4) sb.append('0')
+            sb.append(hex)
+        }
+    }
+}
+
+fun escapeSmaliString(s: String): String {
+    var simple = true
+    for (ch in s) {
+        if (ch < ' ' || ch >= '\u007f' || ch == '\'' || ch == '"' || ch == '\\') { simple = false; break }
+    }
+    if (simple) return s
+    val sb = StringBuilder(s.length + 8)
+    for (ch in s) escapeSmaliChar(sb, ch)
+    return sb.toString()
 }
 
 fun isDefaultValue(type: String, value: String?): Boolean {
@@ -320,8 +355,27 @@ private fun renderMethod(sb: StringBuilder, m: DexMethodData, options: DexCompar
     val mods = formatAccessFlags(m.accessFlags, isMethod = true, methodName = m.name)
     val modPrefix = if (mods.isNotEmpty()) "$mods " else ""
     sb.append(".method ").append(modPrefix).append(m.name).append(toSmaliSignature(m.signature)).append("\n")
-    if (!options.ignoreRegisterCount && m.registersCount > 0) {
+    val hasCode = m.codeOff != 0 || m.instructions.isNotEmpty()
+    if (!options.ignoreRegisterCount && hasCode) {
         sb.append("    .registers ").append(m.registersCount).append("\n\n")
+    }
+    if (m.paramAnnotations.isNotEmpty()) {
+        var reg = if (m.accessFlags and 0x0008 != 0) 0 else 1
+        for ((i, t) in parseParamTypesFromSignature(m.signature).withIndex()) {
+            val anns = m.paramAnnotations.getOrNull(i)?.filter { !isIgnoredAnnotation(it.type, options) } ?: emptyList()
+            if (anns.isNotEmpty()) {
+                sb.append("    .param p").append(reg).append("\n")
+                for (ann in anns) {
+                    sb.append("        .annotation ").append(ann.visibility).append(" ").append(toDescriptor(ann.type)).append("\n")
+                    for ((k, v) in ann.elements) {
+                        sb.append("            ").append(k).append(" = ").append(v).append("\n")
+                    }
+                    sb.append("        .end annotation\n")
+                }
+                sb.append("    .end param\n")
+            }
+            reg += if (t == "long" || t == "double") 2 else 1
+        }
     }
     val mAnns = m.annotations.filter { !isIgnoredAnnotation(it.type, options) }
     for (ann in mAnns) {
@@ -402,23 +456,36 @@ class DexBuffer(val bytes: ByteArray) {
         return Pair(result, (index - offset).coerceAtLeast(1))
     }
 
+    /** Decodes a dex string_data_item (Modified UTF-8: C0 80 = NUL, supplementary chars as surrogate pairs). */
     fun readString(offset: Int): String {
         if (offset < 0 || offset >= bytes.size) return ""
         val p = readUleb128Packed(offset)
-        var strOffset = offset + (p ushr 32).toInt()
-        val start = strOffset
+        var pos = offset + (p ushr 32).toInt()
+        val utf16Len = (p and 0xFFFFFFFFL).toInt()
         val size = bytes.size
-        while (strOffset < size && bytes[strOffset] != 0.toByte()) {
-            strOffset++
-        }
-        if (strOffset > start) {
-            return try {
-                String(bytes, start, strOffset - start, Charsets.UTF_8)
-            } catch (e: Exception) {
-                ""
+        val sb = StringBuilder(utf16Len.coerceIn(0, 4096))
+        while (pos < size) {
+            val a = bytes[pos].toInt() and 0xFF
+            if (a == 0) break
+            when {
+                a < 0x80 -> { sb.append(a.toChar()); pos++ }
+                (a and 0xE0) == 0xC0 -> {
+                    if (pos + 1 >= size) break
+                    val b = bytes[pos + 1].toInt() and 0x3F
+                    sb.append((((a and 0x1F) shl 6) or b).toChar())
+                    pos += 2
+                }
+                (a and 0xF0) == 0xE0 -> {
+                    if (pos + 2 >= size) break
+                    val b = bytes[pos + 1].toInt() and 0x3F
+                    val c = bytes[pos + 2].toInt() and 0x3F
+                    sb.append((((a and 0x0F) shl 12) or (b shl 6) or c).toChar())
+                    pos += 3
+                }
+                else -> { sb.append('\uFFFD'); pos++ }
             }
         }
-        return ""
+        return sb.toString()
     }
 }
 
@@ -790,7 +857,9 @@ object DexParser {
                     hash = mixLong(hash, 0x0300L)
                     hash = mixLong(hash, elemWidth.toLong())
                     hash = mixLong(hash, size.toLong())
-                    val dataWords = (size * elemWidth + 1) / 2
+                    val dataWordsL = ((size.toLong() and 0xFFFFFFFFL) * elemWidth + 1) / 2
+                    if (dataWordsL > insnsSize) break
+                    val dataWords = dataWordsL.toInt()
                     for (i in 0 until dataWords) {
                         val w = buffer.readUShort(codeOff + 16 + (pc + 4 + i) * 2)
                         hash = mixLong(hash, w.toLong())
@@ -1070,22 +1139,48 @@ object DexParser {
 
     private val dexFileBytesCache = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()
     private val dexContextCache = java.util.concurrent.ConcurrentHashMap<String, DexContext>()
+    private const val MAX_CACHED_DEX_BYTES = 192L * 1024L * 1024L
+
+    /**
+     * Cache key includes path, length and mtime so a temp file that is re-extracted
+     * to the same path with new content can never serve stale bytes.
+     */
+    private fun cacheKeyOf(file: java.io.File): String =
+        "${file.absolutePath}|${file.length()}|${file.lastModified()}"
 
     /**
      * Caches in-memory DEX bytes to prevent re-reading 10MB-30MB DEX files from disk
      * for every single disassembled class during diff and export.
      */
     fun getOrLoadDexBytes(file: java.io.File): ByteArray? {
-        val path = file.absolutePath
-        dexFileBytesCache[path]?.let { return it }
         if (!file.exists()) return null
+        val key = cacheKeyOf(file)
+        dexFileBytesCache[key]?.let { return it }
+        // Drop stale entries of the same path (file was replaced)
+        val prefix = file.absolutePath + "|"
+        dexFileBytesCache.keys.removeAll { it.startsWith(prefix) }
+        dexContextCache.keys.removeAll { it.startsWith(prefix) }
+        // Bound total memory
+        var total = 0L
+        for (v in dexFileBytesCache.values) total += v.size
+        if (total + file.length() > MAX_CACHED_DEX_BYTES) {
+            dexFileBytesCache.clear()
+            dexContextCache.clear()
+        }
         return try {
             val bytes = file.readBytes()
-            dexFileBytesCache[path] = bytes
+            dexFileBytesCache[key] = bytes
             bytes
         } catch (e: Throwable) {
             null
         }
+    }
+
+    /** Forget everything cached for a path (call before overwriting a temp dex file). */
+    fun invalidateDexFile(file: java.io.File) {
+        val prefix = file.absolutePath + "|"
+        dexFileBytesCache.keys.removeAll { it.startsWith(prefix) }
+        dexContextCache.keys.removeAll { it.startsWith(prefix) }
     }
 
     fun clearDexFileBytesCache() {
@@ -1101,16 +1196,17 @@ object DexParser {
         val typeIdsSize: Int,
         val typeIdsOff: Int,
         val protoIdsOff: Int,
+        val protoIdsSize: Int,
         val fieldIdsOff: Int,
         val fieldIdsSize: Int,
         val methodIdsOff: Int,
         val methodIdsSize: Int
     ) {
-        val stringCache = arrayOfNulls<String>(stringIdsSize)
-        val typeCache = arrayOfNulls<String>(typeIdsSize)
-        val formattedTypeCache = arrayOfNulls<String>(typeIdsSize)
-        val fieldCache = arrayOfNulls<DexFieldData>(fieldIdsSize)
-        val methodCache = arrayOfNulls<DexMethodData>(methodIdsSize)
+        val stringCache = arrayOfNulls<String>(stringIdsSize.coerceAtLeast(0))
+        val typeCache = arrayOfNulls<String>(typeIdsSize.coerceAtLeast(0))
+        val formattedTypeCache = arrayOfNulls<String>(typeIdsSize.coerceAtLeast(0))
+        val fieldCache = arrayOfNulls<DexFieldData>(fieldIdsSize.coerceAtLeast(0))
+        val methodCache = arrayOfNulls<DexMethodData>(methodIdsSize.coerceAtLeast(0))
 
         fun resolveString(idx: Int): String {
             if (idx !in 0 until stringIdsSize) return ""
@@ -1203,7 +1299,7 @@ object DexParser {
                 val methodName = resolveString(nameIdx)
 
                 val returnTypeIdx = buffer.readUInt(protoIdsOff + protoIdx * 12 + 4)
-                val returnType = resolveFormattedType(returnTypeIdx.toInt())
+                val returnType = resolveFormattedType(returnTypeIdx)
 
                 val paramsOff = buffer.readUInt(protoIdsOff + protoIdx * 12 + 8)
                 val params = mutableListOf<String>()
@@ -1219,22 +1315,38 @@ object DexParser {
             }
             return m
         }
+
+        /** Smali style proto: (Ljava/lang/String;I)V */
+        fun resolveProtoDescriptor(protoIdx: Int): String {
+            if (protoIdx < 0 || protoIdx >= protoIdsSize) return "proto@$protoIdx"
+            val returnTypeIdx = buffer.readUInt(protoIdsOff + protoIdx * 12 + 4)
+            val paramsOff = buffer.readUInt(protoIdsOff + protoIdx * 12 + 8)
+            val sb = StringBuilder("(")
+            if (paramsOff != 0) {
+                val size = buffer.readUInt(paramsOff)
+                for (p in 0 until size) {
+                    sb.append(resolveType(buffer.readUShort(paramsOff + 4 + p * 2)))
+                }
+            }
+            sb.append(')').append(resolveType(returnTypeIdx))
+            return sb.toString()
+        }
     }
 
     private fun getOrCreateDexContext(cls: DexClass, bytes: ByteArray): DexContext {
-        val cacheKey = cls.sourceFile?.absolutePath ?: System.identityHashCode(bytes).toString()
-        return dexContextCache.computeIfAbsent(cacheKey) {
+        fun build(): DexContext {
             val buffer = DexBuffer(bytes)
             val stringIdsSize = buffer.readUInt(56)
             val stringIdsOff = buffer.readUInt(60)
             val typeIdsSize = buffer.readUInt(64)
             val typeIdsOff = buffer.readUInt(68)
+            val protoIdsSize = buffer.readUInt(72)
             val protoIdsOff = buffer.readUInt(76)
             val fieldIdsSize = buffer.readUInt(80)
             val fieldIdsOff = if (cls.fieldIdsOff != 0) cls.fieldIdsOff else buffer.readUInt(84)
             val methodIdsSize = buffer.readUInt(88)
             val methodIdsOff = if (cls.methodIdsOff != 0) cls.methodIdsOff else buffer.readUInt(92)
-            DexContext(
+            return DexContext(
                 bytes = bytes,
                 buffer = buffer,
                 stringIdsSize = stringIdsSize,
@@ -1242,12 +1354,24 @@ object DexParser {
                 typeIdsSize = typeIdsSize,
                 typeIdsOff = typeIdsOff,
                 protoIdsOff = protoIdsOff,
+                protoIdsSize = protoIdsSize,
                 fieldIdsOff = fieldIdsOff,
                 fieldIdsSize = fieldIdsSize,
                 methodIdsOff = methodIdsOff,
                 methodIdsSize = methodIdsSize
             )
         }
+
+        val src = cls.sourceFile
+        // Only cache when the bytes really come from the keyed file. Throw-away byte arrays
+        // (e.g. DexClassPointer) must not be cached: identityHashCode keys collide and leak memory.
+        if (src == null || !src.exists()) return build()
+        val key = cacheKeyOf(src)
+        val cached = dexContextCache[key]
+        if (cached != null && cached.bytes === bytes) return cached
+        val ctx = build()
+        if (dexFileBytesCache[key] === bytes) dexContextCache[key] = ctx
+        return ctx
     }
 
     fun disassembleClassMethods(cls: DexClass, options: DexCompareOptions = DexCompareOptions()): List<DexMethodData> {
@@ -1271,12 +1395,44 @@ object DexParser {
                     fieldIdsSize = ctx.fieldIdsSize,
                     methodIdsOff = ctx.methodIdsOff,
                     methodIdsSize = ctx.methodIdsSize,
-                    options = options
+                    options = options,
+                    resolveProto = ctx::resolveProtoDescriptor
                 )
                 m.copy(instructions = insns)
             } else {
                 m
             }
+        }
+    }
+
+    /** Length in 16-bit code units of a switch / array payload, or -1 if malformed. */
+    private fun payloadUnits(buffer: DexBuffer, base: Int, pc: Int, insn: Int): Int {
+        return when (insn) {
+            0x0100 -> buffer.readUShort(base + (pc + 1) * 2) * 2 + 4
+            0x0200 -> buffer.readUShort(base + (pc + 1) * 2) * 4 + 2
+            0x0300 -> {
+                val width = buffer.readUShort(base + (pc + 1) * 2).toLong()
+                val size = buffer.readUInt(base + (pc + 2) * 2).toLong() and 0xFFFFFFFFL
+                val units = (size * width + 1) / 2 + 4
+                if (units > 0x3FFFFFFF) -1 else units.toInt()
+            }
+            else -> -1
+        }
+    }
+
+    private fun formatArrayElement(value: Long, width: Int): String {
+        return when (width) {
+            1 -> {
+                val v = value.toByte().toLong()
+                (if (v < 0) "-0x${java.lang.Long.toHexString(-v)}" else "0x${java.lang.Long.toHexString(v)}") + "t"
+            }
+            2 -> {
+                val v = value.toShort().toLong()
+                (if (v < 0) "-0x${java.lang.Long.toHexString(-v)}" else "0x${java.lang.Long.toHexString(v)}") + "s"
+            }
+            4 -> formatLiteralInt(value.toInt())
+            8 -> formatLiteralLong(value)
+            else -> "0x${java.lang.Long.toHexString(value)}"
         }
     }
 
@@ -1294,29 +1450,78 @@ object DexParser {
         fieldIdsSize: Int,
         methodIdsOff: Int,
         methodIdsSize: Int,
-        options: DexCompareOptions
+        options: DexCompareOptions,
+        resolveProto: (Int) -> String = { "proto@$it" }
     ): List<String> {
         if (codeOff == 0) return emptyList()
         val registersSize = buffer.readUShort(codeOff)
+        val insSize = buffer.readUShort(codeOff + 2)
         val insnsSize = buffer.readUInt(codeOff + 12)
         if (insnsSize <= 0 || codeOff + 16 + insnsSize * 2 > bytes.size) return emptyList()
+        val base = codeOff + 16
 
-        val isStatic = (mAccessFlags and 0x0008) != 0
-        var totalParamRegs = if (isStatic) 0 else 1
-        for (p in paramTypes) {
-            if (p == "long" || p == "double" || p == "J" || p == "D") {
-                totalParamRegs += 2
-            } else {
-                totalParamRegs += 1
-            }
-        }
-        val firstParamReg = if (registersSize > 0) registersSize - totalParamRegs else -1
+        fun unit(i: Int): Int = buffer.readUShort(base + i * 2)
+        fun unit32(i: Int): Int = (unit(i) and 0xFFFF) or (unit(i + 1) shl 16)
+
+        // Parameter registers occupy the last `ins_size` registers (ins_size comes straight from code_item).
+        val firstParamReg = if (insSize in 1..registersSize) registersSize - insSize else -1
 
         fun formatReg(r: Int): String {
             if (firstParamReg >= 0 && r >= firstParamReg) {
                 return "p${r - firstParamReg}"
             }
             return "v$r"
+        }
+
+        fun fieldRef(idx: Int): String {
+            if (idx !in 0 until fieldIdsSize) return "field@$idx"
+            val classIdx = buffer.readUShort(fieldIdsOff + idx * 8)
+            val f = resolveField(idx)
+            return "${resolveType(classIdx)}->${f.name}:${toDescriptor(f.typeName)}"
+        }
+
+        fun methodRef(idx: Int): String {
+            if (idx !in 0 until methodIdsSize) return "method@$idx"
+            val classIdx = buffer.readUShort(methodIdsOff + idx * 8)
+            val m = resolveMethod(idx)
+            return "${resolveType(classIdx)}->${m.name}${toSmaliSignature(m.signature)}"
+        }
+
+        fun regList35c(insn: Int, insn3: Int): String {
+            val count = (insn ushr 12) and 0xF
+            val regs = intArrayOf(insn3 and 0xF, (insn3 ushr 4) and 0xF, (insn3 ushr 8) and 0xF, (insn3 ushr 12) and 0xF, (insn ushr 8) and 0xF)
+            val sb = StringBuilder()
+            for (i in 0 until minOf(count, 5)) {
+                if (i > 0) sb.append(", ")
+                sb.append(formatReg(regs[i]))
+            }
+            return sb.toString()
+        }
+
+        fun regRange(count: Int, startReg: Int): String =
+            if (count > 0) "${formatReg(startReg)} .. ${formatReg(startReg + count - 1)}" else ""
+
+        // Pre-pass: map every switch payload to the address of the switch instruction that uses it.
+        // Switch targets are relative to the switch instruction, NOT to the payload.
+        val packedBase = HashMap<Int, Int>()
+        val sparseBase = HashMap<Int, Int>()
+        run {
+            var p = 0
+            while (p < insnsSize) {
+                val insn = unit(p)
+                if (insn == 0x0100 || insn == 0x0200 || insn == 0x0300) {
+                    val u = payloadUnits(buffer, base, p, insn)
+                    if (u <= 0) break
+                    p += u
+                    continue
+                }
+                val op = insn and 0xFF
+                val len = getOpcodeLength(op)
+                if (len <= 0 || p + len > insnsSize) break
+                if (op == 0x2b) packedBase[p + unit32(p + 1)] = p
+                else if (op == 0x2c) sparseBase[p + unit32(p + 1)] = p
+                p += len
+            }
         }
 
         // Pass 1: Identify all branch & handler target offsets in Baksmali-style sequential order
@@ -1344,12 +1549,13 @@ object DexParser {
         var pc = 0
         while (pc < insnsSize) {
             val offset = pc
-            val insn = buffer.readUShort(codeOff + 16 + pc * 2)
+            val insn = unit(pc)
 
             if (insn == 0x0100) { // PACKED_SWITCH_PAYLOAD
-                val size = buffer.readUShort(codeOff + 16 + (pc + 1) * 2)
+                val size = unit(pc + 1)
+                val sw = packedBase[pc] ?: pc
                 for (i in 0 until size) {
-                    val target = buffer.readUInt(codeOff + 16 + (pc + 4 + i * 2) * 2)
+                    val target = sw + buffer.readUInt(base + (pc + 4 + i * 2) * 2)
                     if (!pswitchLabels.containsKey(target)) {
                         pswitchLabels[target] = ":pswitch_${Integer.toHexString(pswitchCount++)}"
                     }
@@ -1357,9 +1563,10 @@ object DexParser {
                 pc += (size * 2) + 4
                 continue
             } else if (insn == 0x0200) { // SPARSE_SWITCH_PAYLOAD
-                val size = buffer.readUShort(codeOff + 16 + (pc + 1) * 2)
+                val size = unit(pc + 1)
+                val sw = sparseBase[pc] ?: pc
                 for (i in 0 until size) {
-                    val target = buffer.readUInt(codeOff + 16 + (pc + 2 + size * 2 + i * 2) * 2)
+                    val target = sw + buffer.readUInt(base + (pc + 2 + size * 2 + i * 2) * 2)
                     if (!sswitchLabels.containsKey(target)) {
                         sswitchLabels[target] = ":sswitch_${Integer.toHexString(sswitchCount++)}"
                     }
@@ -1367,9 +1574,9 @@ object DexParser {
                 pc += (size * 4) + 2
                 continue
             } else if (insn == 0x0300) { // FILL_ARRAY_DATA_PAYLOAD
-                val elemWidth = buffer.readUShort(codeOff + 16 + (pc + 1) * 2)
-                val size = buffer.readUInt(codeOff + 16 + (pc + 2) * 2)
-                pc += (size * elemWidth + 1) / 2 + 4
+                val u = payloadUnits(buffer, base, pc, insn)
+                if (u <= 0) break
+                pc += u
                 continue
             }
 
@@ -1390,25 +1597,16 @@ object DexParser {
                         }
                     }
                     2 -> {
-                        val insn2 = buffer.readUShort(codeOff + 16 + (pc + 1) * 2)
+                        val insn2 = unit(pc + 1)
                         when (opcode) {
                             0x29 -> {
-                                val a = insn2.toShort().toInt()
-                                val target = offset + a
+                                val target = offset + insn2.toShort().toInt()
                                 if (!gotoLabels.containsKey(target)) {
                                     gotoLabels[target] = ":goto_${Integer.toHexString(gotoCount++)}"
                                 }
                             }
-                            in 0x32..0x37 -> {
-                                val c = insn2.toShort().toInt()
-                                val target = offset + c
-                                if (!condLabels.containsKey(target)) {
-                                    condLabels[target] = ":cond_${Integer.toHexString(condCount++)}"
-                                }
-                            }
-                            in 0x38..0x3d -> {
-                                val b = insn2.toShort().toInt()
-                                val target = offset + b
+                            in 0x32..0x3d -> {
+                                val target = offset + insn2.toShort().toInt()
                                 if (!condLabels.containsKey(target)) {
                                     condLabels[target] = ":cond_${Integer.toHexString(condCount++)}"
                                 }
@@ -1416,33 +1614,27 @@ object DexParser {
                         }
                     }
                     3 -> {
-                        val insn2 = buffer.readUShort(codeOff + 16 + (pc + 1) * 2)
-                        val insn3 = buffer.readUShort(codeOff + 16 + (pc + 2) * 2)
                         when (opcode) {
                             0x2a -> {
-                                val a = (insn2 and 0xFFFF) or (insn3 shl 16)
-                                val target = offset + a
+                                val target = offset + unit32(pc + 1)
                                 if (!gotoLabels.containsKey(target)) {
                                     gotoLabels[target] = ":goto_${Integer.toHexString(gotoCount++)}"
                                 }
                             }
                             0x2b -> {
-                                val b = (insn2 and 0xFFFF) or (insn3 shl 16)
-                                val target = offset + b
+                                val target = offset + unit32(pc + 1)
                                 if (!pswitchDataLabels.containsKey(target)) {
                                     pswitchDataLabels[target] = ":pswitch_data_${Integer.toHexString(pswitchDataCount++)}"
                                 }
                             }
                             0x2c -> {
-                                val b = (insn2 and 0xFFFF) or (insn3 shl 16)
-                                val target = offset + b
+                                val target = offset + unit32(pc + 1)
                                 if (!sswitchDataLabels.containsKey(target)) {
                                     sswitchDataLabels[target] = ":sswitch_data_${Integer.toHexString(sswitchDataCount++)}"
                                 }
                             }
                             0x26 -> {
-                                val b = (insn2 and 0xFFFF) or (insn3 shl 16)
-                                val target = offset + b
+                                val target = offset + unit32(pc + 1)
                                 if (!arrayDataLabels.containsKey(target)) {
                                     arrayDataLabels[target] = ":array_${Integer.toHexString(arrayDataCount++)}"
                                 }
@@ -1489,9 +1681,9 @@ object DexParser {
                     val pAddr = buffer.readUleb128Packed(currH)
                     val addr = (pAddr and 0xFFFFFFFFL).toInt()
                     currH += (pAddr ushr 32).toInt()
-                    
+
                     val catchLabel = catchLabels.getOrPut(addr) { ":catch_${Integer.toHexString(catchCount++)}" }
-                    val expType = toDescriptor(resolveType(typeIdx))
+                    val expType = resolveType(typeIdx)
                     catchDirectives.add(".catch $expType {$tryStartLabel .. $tryEndLabel} $catchLabel")
                 }
                 if (hSize <= 0) {
@@ -1529,14 +1721,15 @@ object DexParser {
             for (lbl in labelsAtOffset) {
                 instructions.add(lbl)
             }
-            val insn = buffer.readUShort(codeOff + 16 + pc * 2)
+            val insn = unit(pc)
 
             if (insn == 0x0100) { // PACKED_SWITCH_PAYLOAD
-                val size = buffer.readUShort(codeOff + 16 + (pc + 1) * 2)
-                val firstKey = buffer.readUInt(codeOff + 16 + (pc + 2) * 2)
-                instructions.add(".packed-switch ${formatLiteralInt(firstKey.toInt())}")
+                val size = unit(pc + 1)
+                val sw = packedBase[pc] ?: pc
+                val firstKey = buffer.readUInt(base + (pc + 2) * 2)
+                instructions.add(".packed-switch ${formatLiteralInt(firstKey)}")
                 for (i in 0 until size) {
-                    val target = buffer.readUInt(codeOff + 16 + (pc + 4 + i * 2) * 2)
+                    val target = sw + buffer.readUInt(base + (pc + 4 + i * 2) * 2)
                     val label = pswitchLabels[target] ?: ":pswitch_$target"
                     instructions.add("    $label")
                 }
@@ -1544,28 +1737,37 @@ object DexParser {
                 pc += (size * 2) + 4
                 continue
             } else if (insn == 0x0200) { // SPARSE_SWITCH_PAYLOAD
-                val size = buffer.readUShort(codeOff + 16 + (pc + 1) * 2)
+                val size = unit(pc + 1)
+                val sw = sparseBase[pc] ?: pc
                 instructions.add(".sparse-switch")
                 for (i in 0 until size) {
-                    val key = buffer.readUInt(codeOff + 16 + (pc + 2 + i * 2) * 2)
-                    val target = buffer.readUInt(codeOff + 16 + (pc + 2 + size * 2 + i * 2) * 2)
+                    val key = buffer.readUInt(base + (pc + 2 + i * 2) * 2)
+                    val target = sw + buffer.readUInt(base + (pc + 2 + size * 2 + i * 2) * 2)
                     val label = sswitchLabels[target] ?: ":sswitch_$target"
-                    instructions.add("    ${formatLiteralInt(key.toInt())} -> $label")
+                    instructions.add("    ${formatLiteralInt(key)} -> $label")
                 }
                 instructions.add(".end sparse-switch")
                 pc += (size * 4) + 2
                 continue
             } else if (insn == 0x0300) { // FILL_ARRAY_DATA_PAYLOAD
-                val elemWidth = buffer.readUShort(codeOff + 16 + (pc + 1) * 2)
-                val size = buffer.readUInt(codeOff + 16 + (pc + 2) * 2)
+                val elemWidth = unit(pc + 1)
+                val size = buffer.readUInt(base + (pc + 2) * 2)
+                val total = payloadUnits(buffer, base, pc, insn)
+                if (total <= 0) {
+                    instructions.add("# malformed array-data payload")
+                    break
+                }
                 instructions.add(".array-data $elemWidth")
-                val dataWords = (size * elemWidth + 1) / 2
-                for (i in 0 until dataWords) {
-                    val w = buffer.readUShort(codeOff + 16 + (pc + 4 + i) * 2)
-                    instructions.add("    0x${String.format("%04x", w)}")
+                val dataStart = base + (pc + 4) * 2
+                for (i in 0 until size) {
+                    var v = 0L
+                    for (b in 0 until minOf(elemWidth, 8)) {
+                        v = v or ((buffer.readByte(dataStart + i * elemWidth + b).toLong() and 0xFFL) shl (b * 8))
+                    }
+                    instructions.add("    ${formatArrayElement(v, elemWidth)}")
                 }
                 instructions.add(".end array-data")
-                pc += dataWords + 4
+                pc += total
                 continue
             }
 
@@ -1625,7 +1827,7 @@ object DexParser {
                         }
                     }
                     2 -> {
-                        val insn2 = buffer.readUShort(codeOff + 16 + (pc + 1) * 2)
+                        val insn2 = unit(pc + 1)
                         when (opcode) {
                             0x02, 0x05, 0x08 -> {
                                 val a = (insn ushr 8) and 0xFF
@@ -1644,7 +1846,7 @@ object DexParser {
                             }
                             0x15 -> {
                                 val a = (insn ushr 8) and 0xFF
-                                val b = insn2.toInt() shl 16
+                                val b = insn2 shl 16
                                 "$name ${formatReg(a)}, ${formatLiteralInt(b)}"
                             }
                             0x19 -> {
@@ -1654,29 +1856,19 @@ object DexParser {
                             }
                             0x1a -> {
                                 val a = (insn ushr 8) and 0xFF
-                                val b = insn2
-                                val str = resolveString(b)
-                                    .replace("\\", "\\\\")
-                                    .replace("\"", "\\\"")
-                                    .replace("\n", "\\n")
-                                    .replace("\r", "\\r")
-                                    .replace("\t", "\\t")
-                                "$name ${formatReg(a)}, \"$str\""
+                                "$name ${formatReg(a)}, \"${escapeSmaliString(resolveString(insn2))}\""
                             }
                             0x1c, 0x1f, 0x22 -> {
                                 val a = (insn ushr 8) and 0xFF
-                                val b = insn2
-                                "$name ${formatReg(a)}, ${toDescriptor(resolveType(b))}"
+                                "$name ${formatReg(a)}, ${resolveType(insn2)}"
                             }
                             0x20, 0x23 -> {
                                 val a = (insn ushr 8) and 0xF
                                 val b = (insn ushr 12) and 0xF
-                                val c = insn2
-                                "$name ${formatReg(a)}, ${formatReg(b)}, ${toDescriptor(resolveType(c))}"
+                                "$name ${formatReg(a)}, ${formatReg(b)}, ${resolveType(insn2)}"
                             }
                             0x29 -> {
-                                val a = insn2.toShort().toInt()
-                                val target = offset + a
+                                val target = offset + insn2.toShort().toInt()
                                 val lbl = gotoLabels[target] ?: ":goto_$target"
                                 "goto/16 $lbl"
                             }
@@ -1689,15 +1881,13 @@ object DexParser {
                             in 0x32..0x37 -> {
                                 val a = (insn ushr 8) and 0xF
                                 val b = (insn ushr 12) and 0xF
-                                val c = insn2.toShort().toInt()
-                                val target = offset + c
+                                val target = offset + insn2.toShort().toInt()
                                 val lbl = condLabels[target] ?: ":cond_$target"
                                 "$name ${formatReg(a)}, ${formatReg(b)}, $lbl"
                             }
                             in 0x38..0x3d -> {
                                 val a = (insn ushr 8) and 0xFF
-                                val b = insn2.toShort().toInt()
-                                val target = offset + b
+                                val target = offset + insn2.toShort().toInt()
                                 val lbl = condLabels[target] ?: ":cond_$target"
                                 "$name ${formatReg(a)}, $lbl"
                             }
@@ -1707,28 +1897,14 @@ object DexParser {
                                 val c = insn2 ushr 8
                                 "$name ${formatReg(a)}, ${formatReg(b)}, ${formatReg(c)}"
                             }
-                            in 0x52..0x58, in 0x59..0x5f -> {
+                            in 0x52..0x5f -> {
                                 val a = (insn ushr 8) and 0xF
                                 val b = (insn ushr 12) and 0xF
-                                val c = insn2
-                                if (c in 0 until fieldIdsSize) {
-                                    val classIdx = buffer.readUShort(fieldIdsOff + c * 8)
-                                    val f = resolveField(c)
-                                    "$name ${formatReg(a)}, ${formatReg(b)}, ${toDescriptor(resolveType(classIdx))}->${f.name}:${toDescriptor(f.typeName)}"
-                                } else {
-                                    "$name ${formatReg(a)}, ${formatReg(b)}, field@$c"
-                                }
+                                "$name ${formatReg(a)}, ${formatReg(b)}, ${fieldRef(insn2)}"
                             }
-                            in 0x60..0x66, in 0x67..0x6d -> {
+                            in 0x60..0x6d -> {
                                 val a = (insn ushr 8) and 0xFF
-                                val b = insn2
-                                if (b in 0 until fieldIdsSize) {
-                                    val classIdx = buffer.readUShort(fieldIdsOff + b * 8)
-                                    val f = resolveField(b)
-                                    "$name ${formatReg(a)}, ${toDescriptor(resolveType(classIdx))}->${f.name}:${toDescriptor(f.typeName)}"
-                                } else {
-                                    "$name ${formatReg(a)}, field@$b"
-                                }
+                                "$name ${formatReg(a)}, ${fieldRef(insn2)}"
                             }
                             in 0x90..0xaf -> {
                                 val a = (insn ushr 8) and 0xFF
@@ -1749,121 +1925,75 @@ object DexParser {
                                 if (c > 127) c -= 256
                                 "$name ${formatReg(a)}, ${formatReg(b)}, ${formatLiteralInt(c)}"
                             }
+                            0xfe -> "const-method-handle ${formatReg((insn ushr 8) and 0xFF)}, method_handle@$insn2"
+                            0xff -> "const-method-type ${formatReg((insn ushr 8) and 0xFF)}, ${resolveProto(insn2)}"
                             else -> "$name ${formatReg((insn ushr 8) and 0xFF)}, ${formatLiteralInt(insn2)}"
                         }
                     }
                     3 -> {
-                        val insn2 = buffer.readUShort(codeOff + 16 + (pc + 1) * 2)
-                        val insn3 = buffer.readUShort(codeOff + 16 + (pc + 2) * 2)
+                        val insn2 = unit(pc + 1)
+                        val insn3 = unit(pc + 2)
                         when (opcode) {
                             0x03, 0x06, 0x09 -> "$name ${formatReg(insn2)}, ${formatReg(insn3)}"
                             0x14 -> {
                                 val a = (insn ushr 8) and 0xFF
-                                val b = (insn2 and 0xFFFF) or (insn3 shl 16)
-                                "$name ${formatReg(a)}, ${formatLiteralInt(b)}"
+                                "$name ${formatReg(a)}, ${formatLiteralInt(unit32(pc + 1))}"
                             }
                             0x17 -> {
                                 val a = (insn ushr 8) and 0xFF
-                                val b = ((insn2 and 0xFFFF) or (insn3 shl 16)).toLong()
-                                "$name ${formatReg(a)}, ${formatLiteralLong(b)}"
+                                "$name ${formatReg(a)}, ${formatLiteralLong(unit32(pc + 1).toLong())}"
                             }
                             0x1b -> {
                                 val a = (insn ushr 8) and 0xFF
-                                val b = (insn2 and 0xFFFF) or (insn3 shl 16)
-                                val str = resolveString(b)
-                                    .replace("\\", "\\\\")
-                                    .replace("\"", "\\\"")
-                                    .replace("\n", "\\n")
-                                    .replace("\r", "\\r")
-                                    .replace("\t", "\\t")
-                                "$name ${formatReg(a)}, \"$str\""
+                                "$name ${formatReg(a)}, \"${escapeSmaliString(resolveString(unit32(pc + 1)))}\""
                             }
                             0x2a -> {
-                                val a = (insn2 and 0xFFFF) or (insn3 shl 16)
-                                val target = offset + a
+                                val target = offset + unit32(pc + 1)
                                 val lbl = gotoLabels[target] ?: ":goto_$target"
                                 "goto/32 $lbl"
                             }
-                            0x24 -> {
-                                val count = (insn ushr 12) and 0xF
-                                val typeIdx = insn2
-                                val reg5 = (insn ushr 8) and 0xF
-                                val reg1 = insn3 and 0xF
-                                val reg2 = (insn3 ushr 4) and 0xF
-                                val reg3 = (insn3 ushr 8) and 0xF
-                                val reg4 = (insn3 ushr 12) and 0xF
-                                val list = listOf(reg1, reg2, reg3, reg4, reg5)
-                                val args = list.take(count).map { formatReg(it) }.joinToString(", ")
-                                "filled-new-array {$args}, ${toDescriptor(resolveType(typeIdx))}"
-                            }
-                            0x25 -> {
-                                val count = (insn ushr 8) and 0xFF
-                                val typeIdx = insn2
-                                val startReg = insn3
-                                val args = if (count > 0) "${formatReg(startReg)}..${formatReg(startReg + count - 1)}" else ""
-                                "filled-new-array/range {$args}, ${toDescriptor(resolveType(typeIdx))}"
-                            }
+                            0x24 -> "filled-new-array {${regList35c(insn, insn3)}}, ${resolveType(insn2)}"
+                            0x25 -> "filled-new-array/range {${regRange((insn ushr 8) and 0xFF, insn3)}}, ${resolveType(insn2)}"
                             0x2b -> {
                                 val a = (insn ushr 8) and 0xFF
-                                val b = (insn2 and 0xFFFF) or (insn3 shl 16)
-                                val target = offset + b
+                                val target = offset + unit32(pc + 1)
                                 val lbl = pswitchDataLabels[target] ?: ":pswitch_data_$target"
                                 "$name ${formatReg(a)}, $lbl"
                             }
                             0x2c -> {
                                 val a = (insn ushr 8) and 0xFF
-                                val b = (insn2 and 0xFFFF) or (insn3 shl 16)
-                                val target = offset + b
+                                val target = offset + unit32(pc + 1)
                                 val lbl = sswitchDataLabels[target] ?: ":sswitch_data_$target"
                                 "$name ${formatReg(a)}, $lbl"
                             }
                             0x26 -> {
                                 val a = (insn ushr 8) and 0xFF
-                                val b = (insn2 and 0xFFFF) or (insn3 shl 16)
-                                val target = offset + b
+                                val target = offset + unit32(pc + 1)
                                 val lbl = arrayDataLabels[target] ?: ":array_$target"
                                 "$name ${formatReg(a)}, $lbl"
                             }
-                            in 0x6e..0x72 -> {
-                                val count = (insn ushr 12) and 0xF
-                                val methIdx = insn2
-                                val reg5 = (insn ushr 8) and 0xF
-                                val reg1 = insn3 and 0xF
-                                val reg2 = (insn3 ushr 4) and 0xF
-                                val reg3 = (insn3 ushr 8) and 0xF
-                                val reg4 = (insn3 ushr 12) and 0xF
-
-                                val list = listOf(reg1, reg2, reg3, reg4, reg5)
-                                val args = list.take(count).map { formatReg(it) }.joinToString(", ")
-                                if (methIdx in 0 until methodIdsSize) {
-                                    val classIdx = buffer.readUShort(methodIdsOff + methIdx * 8)
-                                    val m = resolveMethod(methIdx)
-                                    "$name {$args}, ${toDescriptor(resolveType(classIdx))}->${m.name}${toSmaliSignature(m.signature)}"
-                                } else {
-                                    "$name {$args}, method@$methIdx"
-                                }
-                            }
-                            in 0x74..0x78 -> {
-                                val count = (insn ushr 8) and 0xFF
-                                val methIdx = insn2
-                                val startReg = insn3
-                                val args = if (count > 0) "${formatReg(startReg)}..${formatReg(startReg + count - 1)}" else ""
-                                if (methIdx in 0 until methodIdsSize) {
-                                    val classIdx = buffer.readUShort(methodIdsOff + methIdx * 8)
-                                    val m = resolveMethod(methIdx)
-                                    "$name {$args}, ${toDescriptor(resolveType(classIdx))}->${m.name}${toSmaliSignature(m.signature)}"
-                                } else {
-                                    "$name {$args}, method@$methIdx"
-                                }
-                            }
+                            in 0x6e..0x72 -> "$name {${regList35c(insn, insn3)}}, ${methodRef(insn2)}"
+                            in 0x74..0x78 -> "$name {${regRange((insn ushr 8) and 0xFF, insn3)}}, ${methodRef(insn2)}"
+                            0xfc -> "invoke-custom {${regList35c(insn, insn3)}}, call_site@$insn2"
+                            0xfd -> "invoke-custom/range {${regRange((insn ushr 8) and 0xFF, insn3)}}, call_site@$insn2"
                             else -> "$name ${formatReg((insn ushr 8) and 0xFF)}, ${formatLiteralInt(insn2)}, ${formatLiteralInt(insn3)}"
                         }
                     }
+                    4 -> {
+                        val insn2 = unit(pc + 1)
+                        val insn3 = unit(pc + 2)
+                        val insn4 = unit(pc + 3)
+                        when (opcode) {
+                            0xfa -> "invoke-polymorphic {${regList35c(insn, insn3)}}, ${methodRef(insn2)}, ${resolveProto(insn4)}"
+                            0xfb -> "invoke-polymorphic/range {${regRange((insn ushr 8) and 0xFF, insn3)}}, ${methodRef(insn2)}, ${resolveProto(insn4)}"
+                            else -> name
+                        }
+                    }
                     5 -> {
-                        val insn2 = buffer.readUShort(codeOff + 16 + (pc + 1) * 2).toLong() and 0xFFFFL
-                        val insn3 = buffer.readUShort(codeOff + 16 + (pc + 2) * 2).toLong() and 0xFFFFL
-                        val insn4 = buffer.readUShort(codeOff + 16 + (pc + 3) * 2).toLong() and 0xFFFFL
-                        val insn5 = buffer.readUShort(codeOff + 16 + (pc + 4) * 2).toLong() and 0xFFFFL
+                        val insn2 = unit(pc + 1).toLong() and 0xFFFFL
+                        val insn3 = unit(pc + 2).toLong() and 0xFFFFL
+                        val insn4 = unit(pc + 3).toLong() and 0xFFFFL
+                        val insn5 = unit(pc + 4).toLong() and 0xFFFFL
                         val a = (insn ushr 8) and 0xFF
                         val v = insn2 or (insn3 shl 16) or (insn4 shl 32) or (insn5 shl 48)
                         "const-wide ${formatReg(a)}, ${formatLiteralLong(v)}"
@@ -1878,6 +2008,11 @@ object DexParser {
             pc += len
         }
 
+        // Labels that point just past the last instruction (e.g. a try block that ends at the end of the code)
+        for (lbl in getLabelsForOffset(insnsSize)) {
+            instructions.add(lbl)
+        }
+
         if (catchDirectives.isNotEmpty()) {
             instructions.addAll(catchDirectives)
         }
@@ -1885,97 +2020,85 @@ object DexParser {
         return instructions
     }
 
+    /** Resolves index based encoded values (field / method / proto) to smali references. */
+    internal interface DexRefResolver {
+        fun field(idx: Int): String
+        fun method(idx: Int): String
+        fun proto(idx: Int): String
+    }
+
+    private fun signedHexWithSuffix(v: Long, suffix: String): String =
+        if (v < 0) "-0x${java.lang.Long.toHexString(-v)}$suffix" else "0x${java.lang.Long.toHexString(v)}$suffix"
+
     private fun readEncodedValue(
         buffer: DexBuffer,
         offset: Int,
         resolveString: (Int) -> String,
         resolveType: (Int) -> String,
-        formatDescriptor: (String) -> String
+        formatDescriptor: (String) -> String,
+        refs: DexRefResolver? = null
     ): Pair<String, Int> {
         var curr = offset
         val header = buffer.readByte(curr).toInt() and 0xFF
         curr++
         val valueType = header and 0x1F
         val valueArg = header ushr 5
+        val size = valueArg + 1
+
+        fun readUnsigned(n: Int): Long {
+            var v = 0L
+            for (i in 0 until n.coerceAtMost(8)) {
+                v = v or ((buffer.readByte(curr + i).toLong() and 0xFFL) shl (i * 8))
+            }
+            return v
+        }
+
+        fun readSigned(n: Int): Long {
+            val v = readUnsigned(n)
+            val shift = (8 - n.coerceAtMost(8)) * 8
+            return (v shl shift) shr shift
+        }
 
         return when (valueType) {
-            0x00 -> { // BYTE
-                val v = buffer.readByte(curr).toInt()
-                Pair(formatLiteralInt(v), curr + 1 - offset)
-            }
-            0x02 -> { // SHORT
-                val size = valueArg + 1
-                var v = 0
-                for (i in 0 until size) {
-                    v = v or ((buffer.readByte(curr + i).toInt() and 0xFF) shl (i * 8))
-                }
-                val shift = (4 - size) * 8
-                val extended = (v shl shift) shr shift
-                Pair(formatLiteralInt(extended), curr + size - offset)
-            }
+            0x00 -> Pair(signedHexWithSuffix(readSigned(1), "t"), 1 + 1) // BYTE
+            0x02 -> Pair(signedHexWithSuffix(readSigned(size), "s"), size + 1) // SHORT
             0x03 -> { // CHAR
-                val size = valueArg + 1
-                var v = 0
-                for (i in 0 until size) {
-                    v = v or ((buffer.readByte(curr + i).toInt() and 0xFF) shl (i * 8))
-                }
-                Pair("'${v.toChar()}'", curr + size - offset)
+                val sb = StringBuilder("'")
+                escapeSmaliChar(sb, readUnsigned(size).toInt().toChar())
+                sb.append('\'')
+                Pair(sb.toString(), size + 1)
             }
-            0x04 -> { // INT
-                val size = valueArg + 1
-                var v = 0
-                for (i in 0 until size) {
-                    v = v or ((buffer.readByte(curr + i).toInt() and 0xFF) shl (i * 8))
-                }
-                val shift = (4 - size) * 8
-                val extended = (v shl shift) shr shift
-                Pair(formatLiteralInt(extended), curr + size - offset)
+            0x04 -> Pair(formatLiteralInt(readSigned(size).toInt()), size + 1) // INT
+            0x06 -> Pair(formatLiteralLong(readSigned(size)), size + 1) // LONG
+            0x10 -> { // FLOAT (stored right-zero-extended)
+                val bits = (readUnsigned(size) shl ((4 - size.coerceAtMost(4)) * 8)).toInt()
+                Pair("${java.lang.Float.intBitsToFloat(bits)}f", size + 1)
             }
-            0x06 -> { // LONG
-                val size = valueArg + 1
-                var v = 0L
-                for (i in 0 until size) {
-                    v = v or ((buffer.readByte(curr + i).toLong() and 0xFFL) shl (i * 8))
-                }
-                val shift = (8 - size) * 8
-                val extended = (v shl shift) shr shift
-                Pair(formatLiteralLong(extended), curr + size - offset)
+            0x11 -> { // DOUBLE (stored right-zero-extended)
+                val bits = readUnsigned(size) shl ((8 - size.coerceAtMost(8)) * 8)
+                Pair("${java.lang.Double.longBitsToDouble(bits)}", size + 1)
             }
-            0x10 -> { // FLOAT
-                val size = valueArg + 1
-                var v = 0
-                for (i in 0 until size) {
-                    v = v or ((buffer.readByte(curr + i).toInt() and 0xFF) shl (i * 8))
-                }
-                val bits = v shl ((4 - size) * 8)
-                Pair("${java.lang.Float.intBitsToFloat(bits)}f", curr + size - offset)
+            0x15 -> { // METHOD_TYPE
+                val idx = readUnsigned(size).toInt()
+                Pair(refs?.proto(idx) ?: "proto@$idx", size + 1)
             }
-            0x11 -> { // DOUBLE
-                val size = valueArg + 1
-                var v = 0L
-                for (i in 0 until size) {
-                    v = v or ((buffer.readByte(curr + i).toLong() and 0xFFL) shl (i * 8))
-                }
-                val bits = v shl ((8 - size) * 8)
-                Pair("${java.lang.Double.longBitsToDouble(bits)}", curr + size - offset)
-            }
+            0x16 -> Pair("method_handle@${readUnsigned(size).toInt()}", size + 1) // METHOD_HANDLE
             0x17 -> { // STRING
-                val size = valueArg + 1
-                var idx = 0
-                for (i in 0 until size) {
-                    idx = idx or ((buffer.readByte(curr + i).toInt() and 0xFF) shl (i * 8))
-                }
-                val str = resolveString(idx)
-                Pair("\"${str.replace("\"", "\\\"")}\"", curr + size - offset)
+                val idx = readUnsigned(size).toInt()
+                Pair("\"${escapeSmaliString(resolveString(idx))}\"", size + 1)
             }
-            0x18 -> { // TYPE
-                val size = valueArg + 1
-                var idx = 0
-                for (i in 0 until size) {
-                    idx = idx or ((buffer.readByte(curr + i).toInt() and 0xFF) shl (i * 8))
-                }
-                val typeStr = formatDescriptor(resolveType(idx))
-                Pair("$typeStr.class", curr + size - offset)
+            0x18 -> Pair(resolveType(readUnsigned(size).toInt()), size + 1) // TYPE (descriptor)
+            0x19 -> { // FIELD
+                val idx = readUnsigned(size).toInt()
+                Pair(refs?.field(idx) ?: "field@$idx", size + 1)
+            }
+            0x1a -> { // METHOD
+                val idx = readUnsigned(size).toInt()
+                Pair(refs?.method(idx) ?: "method@$idx", size + 1)
+            }
+            0x1b -> { // ENUM
+                val idx = readUnsigned(size).toInt()
+                Pair(".enum ${refs?.field(idx) ?: "field@$idx"}", size + 1)
             }
             0x1c -> { // ARRAY
                 val p = buffer.readUleb128Packed(curr)
@@ -1983,7 +2106,7 @@ object DexParser {
                 curr += (p ushr 32).toInt()
                 val list = mutableListOf<String>()
                 for (i in 0 until arraySize) {
-                    val (itemStr, consumed) = readEncodedValue(buffer, curr, resolveString, resolveType, formatDescriptor)
+                    val (itemStr, consumed) = readEncodedValue(buffer, curr, resolveString, resolveType, formatDescriptor, refs)
                     list.add(itemStr)
                     curr += consumed
                 }
@@ -2001,23 +2124,15 @@ object DexParser {
                     val pName = buffer.readUleb128Packed(curr)
                     val nameIdx = (pName and 0xFFFFFFFFL).toInt()
                     curr += (pName ushr 32).toInt()
-                    val (valStr, consumed) = readEncodedValue(buffer, curr, resolveString, resolveType, formatDescriptor)
+                    val (valStr, consumed) = readEncodedValue(buffer, curr, resolveString, resolveType, formatDescriptor, refs)
                     elements.add("${resolveString(nameIdx)} = $valStr")
                     curr += consumed
                 }
                 Pair("@${resolveType(typeIdx)}(${elements.joinToString(", ")})", curr - offset)
             }
-            0x1e -> { // NULL
-                Pair("null", curr - offset)
-            }
-            0x1f -> { // BOOLEAN
-                val v = if (valueArg != 0) "true" else "false"
-                Pair(v, curr - offset)
-            }
-            else -> {
-                val size = valueArg + 1
-                Pair("val_type_${valueType}_arg_${valueArg}", curr + size - offset)
-            }
+            0x1e -> Pair("null", 1) // NULL
+            0x1f -> Pair(if (valueArg != 0) "true" else "false", 1) // BOOLEAN
+            else -> Pair("val_type_${valueType}_arg_${valueArg}", size + 1)
         }
     }
 
@@ -2026,12 +2141,13 @@ object DexParser {
         setOff: Int,
         resolveString: (Int) -> String,
         resolveType: (Int) -> String,
-        formatDescriptor: (String) -> String
+        formatDescriptor: (String) -> String,
+        refs: DexRefResolver? = null
     ): List<DexAnnotationData> {
         if (setOff == 0) return emptyList()
         return try {
             val size = buffer.readUInt(setOff)
-            val list = ArrayList<DexAnnotationData>(size)
+            val list = ArrayList<DexAnnotationData>(size.coerceIn(0, 1024))
             for (i in 0 until size) {
                 val itemOff = buffer.readUInt(setOff + 4 + i * 4)
                 if (itemOff != 0) {
@@ -2050,12 +2166,12 @@ object DexParser {
                     val elemSize = (pSize and 0xFFFFFFFFL).toInt()
                     curr += (pSize ushr 32).toInt()
 
-                    val elements = mutableMapOf<String, String>()
+                    val elements = linkedMapOf<String, String>()
                     for (e in 0 until elemSize) {
                         val pName = buffer.readUleb128Packed(curr)
                         val nameIdx = (pName and 0xFFFFFFFFL).toInt()
                         curr += (pName ushr 32).toInt()
-                        val (valStr, consumed) = readEncodedValue(buffer, curr, resolveString, resolveType, formatDescriptor)
+                        val (valStr, consumed) = readEncodedValue(buffer, curr, resolveString, resolveType, formatDescriptor, refs)
                         elements[resolveString(nameIdx)] = valStr
                         curr += consumed
                     }
@@ -2066,6 +2182,66 @@ object DexParser {
         } catch (e: Exception) {
             emptyList()
         }
+    }
+
+    /** Parameter annotations: annotation_set_ref_list -> one annotation set per parameter. */
+    private fun parseParamAnnotationList(
+        buffer: DexBuffer,
+        listOff: Int,
+        resolveString: (Int) -> String,
+        resolveType: (Int) -> String,
+        formatDescriptor: (String) -> String,
+        refs: DexRefResolver?
+    ): List<List<DexAnnotationData>> {
+        if (listOff == 0) return emptyList()
+        return try {
+            val count = buffer.readUInt(listOff)
+            val out = ArrayList<List<DexAnnotationData>>(count.coerceIn(0, 256))
+            for (i in 0 until count) {
+                val setOff = buffer.readUInt(listOff + 4 + i * 4)
+                out.add(parseAnnotationSet(buffer, setOff, resolveString, resolveType, formatDescriptor, refs))
+            }
+            out
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    /**
+     * Authoritative equality check for two parsed classes. The 64-bit class signature is only a fast
+     * pre-filter (it is intentionally conservative); the rendered smali, after the same preprocessing
+     * the diff view applies, decides whether a class really differs.
+     */
+    fun isClassModified(
+        src: DexClass,
+        mod: DexClass,
+        options: DexCompareOptions,
+        diffOptions: com.example.diff.DiffOptions? = null
+    ): Boolean {
+        if (src.signature == mod.signature) return false
+        return try {
+            val a = preprocessSmali(src.toTextRepresentation(options).lines(), options)
+            val b = preprocessSmali(mod.toTextRepresentation(options).lines(), options)
+            !FileHelper.areContentsEqual(a, b, diffOptions ?: com.example.diff.DiffOptions())
+        } catch (e: Throwable) {
+            true
+        }
+    }
+
+    private fun hashStr(h: Long, s: String): Long = mixLong(mixString(h, s), 0x1FL)
+
+    private fun hashAnnotations(h0: Long, anns: List<DexAnnotationData>, options: DexCompareOptions): Long {
+        var h = h0
+        for (ann in anns) {
+            if (isIgnoredAnnotation(ann.type, options)) continue
+            h = hashStr(h, ann.visibility)
+            h = hashStr(h, ann.type)
+            for ((k, v) in ann.elements) {
+                h = hashStr(h, k)
+                h = hashStr(h, v)
+            }
+        }
+        return h
     }
 
     fun areDexFilesSemanticallyEqual(
@@ -2102,23 +2278,13 @@ object DexParser {
                 return false
             }
 
-            val classes1 = parse(bytes1, options)
-            val classes2 = parse(bytes2, options)
+            val classes1 = parse(bytes1, options, retainBytesInClass = true)
+            val classes2 = parse(bytes2, options, retainBytesInClass = true)
 
             if (classes1.size != classes2.size) return false
             for ((className, cls1) in classes1) {
                 val cls2 = classes2[className] ?: return false
-                if (cls1.signature != cls2.signature) {
-                    if (diffOptions != null && diffOptions.ignoredLineKeywords.isNotEmpty()) {
-                        val sText = cls1.toTextRepresentation(options)
-                        val mText = cls2.toTextRepresentation(options)
-                        if (!FileHelper.areStringLinesEqual(sText, mText, diffOptions)) {
-                            return false
-                        }
-                    } else {
-                        return false
-                    }
-                }
+                if (isClassModified(cls1, cls2, options, diffOptions)) return false
             }
             true
         } catch (e: Throwable) {
@@ -2286,7 +2452,33 @@ object DexParser {
                 return m
             }
 
-            val fnvPrime = 1099511628211L
+            val refs = object : DexRefResolver {
+                override fun field(idx: Int): String {
+                    if (idx !in 0 until fieldIdsSize) return "field@$idx"
+                    val classIdx = buffer.readUShort(fieldIdsOff + idx * 8)
+                    val f = resolveField(idx)
+                    return "${resolveType(classIdx)}->${f.name}:${toDescriptor(f.typeName)}"
+                }
+
+                override fun method(idx: Int): String {
+                    if (idx !in 0 until methodIdsSize) return "method@$idx"
+                    val classIdx = buffer.readUShort(methodIdsOff + idx * 8)
+                    val m = resolveMethod(idx)
+                    return "${resolveType(classIdx)}->${m.name}${toSmaliSignature(m.signature)}"
+                }
+
+                override fun proto(idx: Int): String {
+                    if (idx < 0 || idx >= protoIdsSize) return "proto@$idx"
+                    val retIdx = buffer.readUInt(protoIdsOff + idx * 12 + 4)
+                    val paramsOff = buffer.readUInt(protoIdsOff + idx * 12 + 8)
+                    val sb = StringBuilder("(")
+                    if (paramsOff != 0) {
+                        val n = buffer.readUInt(paramsOff)
+                        for (p in 0 until n) sb.append(resolveType(buffer.readUShort(paramsOff + 4 + p * 2)))
+                    }
+                    return sb.append(')').append(resolveType(retIdx)).toString()
+                }
+            }
 
             // Parse Class definitions
             for (c in 0 until classDefsSize) {
@@ -2324,6 +2516,7 @@ object DexParser {
                     var classAnnotations = emptyList<DexAnnotationData>()
                     val fieldAnnotationsMap = mutableMapOf<Int, List<DexAnnotationData>>()
                     val methodAnnotationsMap = mutableMapOf<Int, List<DexAnnotationData>>()
+                    val paramAnnotationsMap = mutableMapOf<Int, List<List<DexAnnotationData>>>()
 
                     if (annotationsOff != 0) {
                         try {
@@ -2332,7 +2525,7 @@ object DexParser {
                             val annotatedMethodsSize = buffer.readUInt(annotationsOff + 8)
 
                             if (classAnnOff != 0) {
-                                classAnnotations = parseAnnotationSet(buffer, classAnnOff, ::resolveString, ::resolveType, ::formatDescriptor)
+                                classAnnotations = parseAnnotationSet(buffer, classAnnOff, ::resolveString, ::resolveType, ::formatDescriptor, refs)
                             }
 
                             var annCurr = annotationsOff + 16
@@ -2341,7 +2534,7 @@ object DexParser {
                                 val aOff = buffer.readUInt(annCurr + 4)
                                 annCurr += 8
                                 if (aOff != 0) {
-                                    fieldAnnotationsMap[fIdx] = parseAnnotationSet(buffer, aOff, ::resolveString, ::resolveType, ::formatDescriptor)
+                                    fieldAnnotationsMap[fIdx] = parseAnnotationSet(buffer, aOff, ::resolveString, ::resolveType, ::formatDescriptor, refs)
                                 }
                             }
 
@@ -2350,7 +2543,16 @@ object DexParser {
                                 val aOff = buffer.readUInt(annCurr + 4)
                                 annCurr += 8
                                 if (aOff != 0) {
-                                    methodAnnotationsMap[mIdx] = parseAnnotationSet(buffer, aOff, ::resolveString, ::resolveType, ::formatDescriptor)
+                                    methodAnnotationsMap[mIdx] = parseAnnotationSet(buffer, aOff, ::resolveString, ::resolveType, ::formatDescriptor, refs)
+                                }
+                            }
+                            val annotatedParamsSize = buffer.readUInt(annotationsOff + 12)
+                            for (i in 0 until annotatedParamsSize) {
+                                val mIdx = buffer.readUInt(annCurr)
+                                val aOff = buffer.readUInt(annCurr + 4)
+                                annCurr += 8
+                                if (aOff != 0) {
+                                    paramAnnotationsMap[mIdx] = parseParamAnnotationList(buffer, aOff, ::resolveString, ::resolveType, ::formatDescriptor, refs)
                                 }
                             }
                         } catch (e: Exception) {
@@ -2367,7 +2569,7 @@ object DexParser {
                             sCurr += (p ushr 32).toInt()
                             val list = ArrayList<String>(sSize)
                             for (i in 0 until sSize) {
-                                val (valStr, bytesConsumed) = readEncodedValue(buffer, sCurr, ::resolveString, ::resolveType, ::formatDescriptor)
+                                val (valStr, bytesConsumed) = readEncodedValue(buffer, sCurr, ::resolveString, ::resolveType, ::formatDescriptor, refs)
                                 list.add(valStr)
                                 sCurr += bytesConsumed
                             }
@@ -2432,176 +2634,92 @@ object DexParser {
                             fields.add(fInfo.copy(accessFlags = flags, annotations = fAnn))
                         }
 
-                        // Direct methods
-                        var lastMethodIdx = 0
-                        for (m in 0 until directMethodsSize) {
-                            val mp1 = buffer.readUleb128Packed(currOff)
-                            lastMethodIdx += (mp1 and 0xFFFFFFFFL).toInt()
-                            currOff += (mp1 ushr 32).toInt()
+                        fun readMethods(count: Int) {
+                            var lastMethodIdx = 0
+                            for (m in 0 until count) {
+                                val mp1 = buffer.readUleb128Packed(currOff)
+                                lastMethodIdx += (mp1 and 0xFFFFFFFFL).toInt()
+                                currOff += (mp1 ushr 32).toInt()
 
-                            val mp2 = buffer.readUleb128Packed(currOff)
-                            val flags = (mp2 and 0xFFFFFFFFL).toInt()
-                            currOff += (mp2 ushr 32).toInt()
+                                val mp2 = buffer.readUleb128Packed(currOff)
+                                val flags = (mp2 and 0xFFFFFFFFL).toInt()
+                                currOff += (mp2 ushr 32).toInt()
 
-                            val mp3 = buffer.readUleb128Packed(currOff)
-                            val codeOff = (mp3 and 0xFFFFFFFFL).toInt()
-                            currOff += (mp3 ushr 32).toInt()
+                                val mp3 = buffer.readUleb128Packed(currOff)
+                                val codeOff = (mp3 and 0xFFFFFFFFL).toInt()
+                                currOff += (mp3 ushr 32).toInt()
 
-                            val regCount = if (codeOff != 0) buffer.readUShort(codeOff) else 0
-                            val methodCodeHash = if (codeOff != 0) {
-                                computeMethodCodeHash(
-                                    buffer,
-                                    bytes,
-                                    codeOff,
-                                    ::resolveString,
-                                    ::resolveType,
-                                    ::resolveField,
-                                    ::resolveMethod,
-                                    fieldIdsOff,
-                                    fieldIdsSize,
-                                    methodIdsOff,
-                                    methodIdsSize,
-                                    options
-                                )
-                            } else {
-                                ""
+                                val regCount = if (codeOff != 0) buffer.readUShort(codeOff) else 0
+                                val methodCodeHash = if (codeOff != 0) {
+                                    computeMethodCodeHash(
+                                        buffer,
+                                        bytes,
+                                        codeOff,
+                                        ::resolveString,
+                                        ::resolveType,
+                                        ::resolveField,
+                                        ::resolveMethod,
+                                        fieldIdsOff,
+                                        fieldIdsSize,
+                                        methodIdsOff,
+                                        methodIdsSize,
+                                        options
+                                    )
+                                } else {
+                                    ""
+                                }
+
+                                val mInfo = resolveMethod(lastMethodIdx)
+                                methods.add(mInfo.copy(
+                                    accessFlags = flags,
+                                    codeHash = methodCodeHash,
+                                    registersCount = regCount,
+                                    instructions = emptyList(),
+                                    codeOff = codeOff,
+                                    annotations = methodAnnotationsMap[lastMethodIdx] ?: emptyList(),
+                                    paramAnnotations = paramAnnotationsMap[lastMethodIdx] ?: emptyList()
+                                ))
                             }
-
-                            val mInfo = resolveMethod(lastMethodIdx)
-                            val mAnn = methodAnnotationsMap[lastMethodIdx] ?: emptyList()
-                            methods.add(mInfo.copy(
-                                accessFlags = flags,
-                                codeHash = methodCodeHash,
-                                registersCount = regCount,
-                                instructions = emptyList(),
-                                codeOff = codeOff,
-                                annotations = mAnn
-                            ))
                         }
 
-                        // Virtual methods
-                        lastMethodIdx = 0
-                        for (m in 0 until virtualMethodsSize) {
-                            val mp1 = buffer.readUleb128Packed(currOff)
-                            lastMethodIdx += (mp1 and 0xFFFFFFFFL).toInt()
-                            currOff += (mp1 ushr 32).toInt()
-
-                            val mp2 = buffer.readUleb128Packed(currOff)
-                            val flags = (mp2 and 0xFFFFFFFFL).toInt()
-                            currOff += (mp2 ushr 32).toInt()
-
-                            val mp3 = buffer.readUleb128Packed(currOff)
-                            val codeOff = (mp3 and 0xFFFFFFFFL).toInt()
-                            currOff += (mp3 ushr 32).toInt()
-
-                            val regCount = if (codeOff != 0) buffer.readUShort(codeOff) else 0
-                            val methodCodeHash = if (codeOff != 0) {
-                                computeMethodCodeHash(
-                                    buffer,
-                                    bytes,
-                                    codeOff,
-                                    ::resolveString,
-                                    ::resolveType,
-                                    ::resolveField,
-                                    ::resolveMethod,
-                                    fieldIdsOff,
-                                    fieldIdsSize,
-                                    methodIdsOff,
-                                    methodIdsSize,
-                                    options
-                                )
-                            } else {
-                                ""
-                            }
-
-                            val mInfo = resolveMethod(lastMethodIdx)
-                            val mAnn = methodAnnotationsMap[lastMethodIdx] ?: emptyList()
-                            methods.add(mInfo.copy(
-                                accessFlags = flags,
-                                codeHash = methodCodeHash,
-                                registersCount = regCount,
-                                instructions = emptyList(),
-                                codeOff = codeOff,
-                                annotations = mAnn
-                            ))
-                        }
+                        // Direct methods first, then virtual methods (dex order)
+                        readMethods(directMethodsSize)
+                        readMethods(virtualMethodsSize)
                     }
 
-                    // Fast deterministic 64-bit FNV-1a class signature
+                    // Fast deterministic 64-bit class signature. It hashes exactly what the smali text shows
+                    // (same annotation filtering, same ordering rules) and is only a pre-filter:
+                    // equal signature => identical text; different signature => verified through text.
                     var classHash = -3750763034362895579L
-                    for (i in 0 until className.length) {
-                        classHash = (classHash xor className[i].code.toLong()) * fnvPrime
-                    }
-                    for (i in 0 until superClassName.length) {
-                        classHash = (classHash xor superClassName[i].code.toLong()) * fnvPrime
-                    }
-                    classHash = (classHash xor accessFlags.toLong()) * fnvPrime
+                    classHash = hashStr(classHash, className)
+                    classHash = hashStr(classHash, superClassName)
+                    classHash = mixLong(classHash, accessFlags.toLong())
+                    for (iface in interfaceNames) classHash = hashStr(classHash, iface)
+                    classHash = hashAnnotations(classHash, classAnnotations, options)
 
-                    val sortedInterfaces = interfaceNames.sorted()
-                    for (iface in sortedInterfaces) {
-                        for (i in 0 until iface.length) {
-                            classHash = (classHash xor iface[i].code.toLong()) * fnvPrime
-                        }
-                    }
-
-                    for (ann in classAnnotations) {
-                        if (!options.ignoreDebugInfo || ann.visibility != "system") {
-                            for (i in 0 until ann.visibility.length) classHash = (classHash xor ann.visibility[i].code.toLong()) * fnvPrime
-                            for (i in 0 until ann.type.length) classHash = (classHash xor ann.type[i].code.toLong()) * fnvPrime
-                            for ((k, v) in ann.elements) {
-                                for (i in 0 until k.length) classHash = (classHash xor k[i].code.toLong()) * fnvPrime
-                                for (i in 0 until v.length) classHash = (classHash xor v[i].code.toLong()) * fnvPrime
-                            }
-                        }
-                    }
-
-                    val sortedFields = fields.sortedBy { it.name }
-                    for (f in sortedFields) {
-                        for (i in 0 until f.name.length) {
-                            classHash = (classHash xor f.name[i].code.toLong()) * fnvPrime
-                        }
-                        for (i in 0 until f.typeName.length) {
-                            classHash = (classHash xor f.typeName[i].code.toLong()) * fnvPrime
-                        }
-                        classHash = (classHash xor f.accessFlags.toLong()) * fnvPrime
+                    val fieldsForHash = if (options.ignoreCompilationOptimizations) fields.sortedBy { it.name } else fields
+                    for (f in fieldsForHash) {
+                        classHash = hashStr(classHash, f.name)
+                        classHash = hashStr(classHash, f.typeName)
+                        classHash = mixLong(classHash, f.accessFlags.toLong())
                         if (!options.ignoreFieldInitialValues && f.initialValue != null) {
-                            for (i in 0 until f.initialValue.length) {
-                                classHash = (classHash xor f.initialValue[i].code.toLong()) * fnvPrime
-                            }
+                            classHash = hashStr(classHash, f.initialValue)
                         }
-                        for (ann in f.annotations) {
-                            if (!options.ignoreDebugInfo || ann.visibility != "system") {
-                                for (i in 0 until ann.visibility.length) classHash = (classHash xor ann.visibility[i].code.toLong()) * fnvPrime
-                                for (i in 0 until ann.type.length) classHash = (classHash xor ann.type[i].code.toLong()) * fnvPrime
-                                for ((k, v) in ann.elements) {
-                                    for (i in 0 until k.length) classHash = (classHash xor k[i].code.toLong()) * fnvPrime
-                                    for (i in 0 until v.length) classHash = (classHash xor v[i].code.toLong()) * fnvPrime
-                                }
-                            }
-                        }
+                        classHash = hashAnnotations(classHash, f.annotations, options)
                     }
 
-                    val sortedMethods = methods.sortedBy { it.name + it.signature }
-                    for (m in sortedMethods) {
-                        for (i in 0 until m.name.length) {
-                            classHash = (classHash xor m.name[i].code.toLong()) * fnvPrime
-                        }
-                        for (i in 0 until m.signature.length) {
-                            classHash = (classHash xor m.signature[i].code.toLong()) * fnvPrime
-                        }
-                        classHash = (classHash xor m.accessFlags.toLong()) * fnvPrime
-                        for (i in 0 until m.codeHash.length) {
-                            classHash = (classHash xor m.codeHash[i].code.toLong()) * fnvPrime
-                        }
-                        for (ann in m.annotations) {
-                            if (!options.ignoreDebugInfo || ann.visibility != "system") {
-                                for (i in 0 until ann.visibility.length) classHash = (classHash xor ann.visibility[i].code.toLong()) * fnvPrime
-                                for (i in 0 until ann.type.length) classHash = (classHash xor ann.type[i].code.toLong()) * fnvPrime
-                                for ((k, v) in ann.elements) {
-                                    for (i in 0 until k.length) classHash = (classHash xor k[i].code.toLong()) * fnvPrime
-                                    for (i in 0 until v.length) classHash = (classHash xor v[i].code.toLong()) * fnvPrime
-                                }
-                            }
+                    val methodsForHash = if (options.ignoreCompilationOptimizations) methods.sortedBy { it.name + it.signature } else methods
+                    for (m in methodsForHash) {
+                        classHash = hashStr(classHash, m.name)
+                        classHash = hashStr(classHash, m.signature)
+                        classHash = mixLong(classHash, m.accessFlags.toLong())
+                        classHash = hashStr(classHash, m.codeHash)
+                        // p-register naming depends on the register count, so keep the pre-filter conservative
+                        classHash = mixLong(classHash, m.registersCount.toLong())
+                        classHash = hashAnnotations(classHash, m.annotations, options)
+                        for ((i, pl) in m.paramAnnotations.withIndex()) {
+                            classHash = mixLong(classHash, i.toLong())
+                            classHash = hashAnnotations(classHash, pl, options)
                         }
                     }
 
@@ -2680,9 +2798,10 @@ object DexParser {
 
             // Skip ignored annotations
             if (line.startsWith(".annotation ")) {
-                val isIgnored = line.contains("Lkotlin/Metadata;") ||
-                        line.contains("Ldalvik/annotation/SourceDebugExtension;") ||
+                // Must mirror isIgnoredAnnotation() exactly so the list status and the shown diff agree.
+                val isIgnored = (options.ignoreDebugInfo && line.contains("Ldalvik/annotation/SourceDebugExtension;")) ||
                         (options.ignoreCompilationOptimizations && (
+                                line.contains("Lkotlin/Metadata;") ||
                                 line.contains("Ldalvik/annotation/MemberClasses;") ||
                                 line.contains("Ldalvik/annotation/InnerClass;") ||
                                 line.contains("Ldalvik/annotation/EnclosingClass;") ||

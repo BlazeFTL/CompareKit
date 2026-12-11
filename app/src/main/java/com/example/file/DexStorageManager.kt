@@ -13,6 +13,23 @@ object DexStorageManager {
 
     private var cacheDir: File? = null
 
+    private val DEX_NAME_REGEX = Regex("^classes(\\d*)\\.dex$", RegexOption.IGNORE_CASE)
+
+    /** classes.dex = 1, classes2.dex = 2 ... classes10.dex = 10 (numeric, not lexicographic). */
+    private fun dexOrderKey(path: String): Int {
+        val base = path.replace('\\', '/').substringAfterLast('/')
+        val m = DEX_NAME_REGEX.find(base) ?: return Int.MAX_VALUE
+        return m.groupValues[1].toIntOrNull() ?: 1
+    }
+
+    /** Class loader order: root classes.dex, classes2.dex, ... first; any other .dex afterwards. */
+    fun <T> dexComparator(nameOf: (T) -> String): Comparator<T> =
+        compareBy<T>(
+            { if (nameOf(it).replace('\\', '/').trimStart('/').contains('/')) 1 else 0 },
+            { dexOrderKey(nameOf(it)) },
+            { nameOf(it) }
+        )
+
     fun init(contextDir: File) {
         val dir = File(contextDir, "comparekit_dex_cache")
         if (!dir.exists()) {
@@ -31,6 +48,7 @@ object DexStorageManager {
     }
 
     fun clearCache() {
+        DexParser.clearDexFileBytesCache()
         try {
             val dir = getOrCreateCacheDir()
             dir.listFiles()?.forEach { file ->
@@ -80,11 +98,13 @@ object DexStorageManager {
                             name.matches(Regex("(?i)(.*classes\\d*\\.dex|.*\\.dex)"))
                         }
                     }
-                    .sortedBy { it.name }
+                    .sortedWith(dexComparator<java.util.zip.ZipEntry> { it.name })
                     .toList()
 
                 for ((idx, entry) in dexEntries.withIndex()) {
                     val tempFile = File(targetDir, "${prefix}${idx}_${entry.name.substringAfterLast('/')}")
+                    // The same temp path is reused for different APKs: never serve stale cached bytes.
+                    DexParser.invalidateDexFile(tempFile)
                     tempFile.outputStream().buffered().use { out ->
                         zip.getInputStream(entry).use { inStream ->
                             inStream.copyTo(out, bufferSize = 64 * 1024)
@@ -119,7 +139,7 @@ object DexStorageManager {
                         file.name.lowercase().endsWith(".dex")
                     }
                 }
-                .sortedBy { it.name }
+                .sortedWith(dexComparator<File> { it.relativeTo(dir).path })
                 .toList()
         } catch (e: Exception) {
             emptyList()

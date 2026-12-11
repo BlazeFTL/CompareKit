@@ -159,14 +159,18 @@ fun UnifiedDiffView(
         }
     }
 
-    val charWidthDp = fontSizeSp * 0.62f
-    val computedWidthDp = remember(stats.maxLineLength, fontSizeSp, showLineNumbers, totalLineNumGutterWidth) {
+    // sp text grows with the system font scale, so the estimated width must too (otherwise lines get clipped).
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val charWidthDp = fontSizeSp * density.fontScale * 0.62f
+    // Compose cannot represent constraints wider than ~262k px: a single huge line would crash the app.
+    val maxContentWidthDp = 200_000f / density.density
+    val computedWidthDp = remember(stats.maxLineLength, charWidthDp, maxContentWidthDp, showLineNumbers, totalLineNumGutterWidth) {
         val lineNumPadding = if (showLineNumbers) {
             totalLineNumGutterWidth.value + 20f
         } else {
             20f
         }
-        (stats.maxLineLength * charWidthDp + lineNumPadding).coerceAtLeast(320f).dp
+        (stats.maxLineLength * charWidthDp + lineNumPadding).coerceIn(320f, maxContentWidthDp).dp
     }
 
     val effectiveLineHeight = (fontSizeSp * lineHeightMultiplier * 1.25f).sp

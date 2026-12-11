@@ -25,6 +25,20 @@
 
 ---
 
+## Build & Release (GitHub Actions)
+
+Actions → **Build APK** → *Run workflow*. Every build is signed with the committed `ci.keystore` (same signature every time, no secrets needed). The APK is uploaded directly (no zip).
+
+| Option | Effect |
+|:---|:---|
+| **Create a GitHub release** | Tags `vX.Y.Z`, generates a changelog from commits since the previous tag, attaches the APK |
+| **Bump version** | Updates `version.properties` and commits it: `1.0.0 → 1.0.9 → 1.1.0 → … → 2.0.0` |
+| **Optimize** | R8 minify + resource shrinking + PNG crunching + locale filter for a smaller APK (on by default; push builds are optimized too) |
+
+Local build: `gradle assembleRelease -Poptimize=false`. Override version with `-PversionName=1.2.3 -PversionCode=10203`.
+
+---
+
 ## Features
 
 | Feature | Description |

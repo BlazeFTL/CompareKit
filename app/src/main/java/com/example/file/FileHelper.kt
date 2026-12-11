@@ -68,12 +68,6 @@ object FileHelper {
         val paths = mutableListOf<String>()
         if (!baseDir.exists() || !baseDir.isDirectory) return emptyList()
         
-        val nonComparableExtensions = setOf(
-            "jpg", "jpeg", "png", "gif", "bmp", "webp",
-            "mp4", "mkv", "avi", "mov", "mp3", "wav", "flac", "ogg",
-            "pdf", "ttf", "otf", "woff", "woff2", "apk", "exe", "dmg", "iso"
-        )
-
         fun traverse(dir: File) {
             val dirName = dir.name.lowercase()
             if (dirName == "dex_cache" || dirName == "comparekit_dex_cache") {
@@ -90,10 +84,8 @@ object FileHelper {
                     if (isApkSigningFile(rel)) {
                         return@forEach
                     }
-                    val ext = file.extension.lowercase()
-                    if (ext !in nonComparableExtensions) {
-                        paths.add(rel)
-                    }
+                    // Images, fonts, media... are compared too (as binary), exactly like the ZIP/APK comparison does.
+                    paths.add(rel)
                 }
             }
         }
@@ -172,7 +164,7 @@ object FileHelper {
                     .filter { entry ->
                         !entry.isDirectory && entry.name.removePrefix("/").matches(Regex("(?i)(.*classes\\d*\\.dex|.*\\.dex)"))
                     }
-                    .sortedBy { it.name }
+                    .sortedWith(DexStorageManager.dexComparator<java.util.zip.ZipEntry> { it.name })
                     .toList()
                 dexEntries.mapNotNull { entry ->
                     try {
@@ -192,7 +184,7 @@ object FileHelper {
         return try {
             val dexFiles = dir.walkTopDown()
                 .filter { it.isFile && it.name.lowercase().endsWith(".dex") }
-                .sortedBy { it.name }
+                .sortedWith(DexStorageManager.dexComparator<File> { it.relativeTo(dir).path })
                 .toList()
             dexFiles.mapNotNull { file ->
                 try { file.readBytes() } catch (e: Exception) { null }
@@ -299,16 +291,21 @@ object FileHelper {
                                 } else if (path.lowercase().endsWith(".xml")) {
                                     val srcBytes = if (srcZip != null) srcZip.getInputStream(srcEntry).use { it.readBytes() } else ByteArray(0)
                                     val modBytes = if (modZip != null) modZip.getInputStream(modEntry).use { it.readBytes() } else ByteArray(0)
-                                    val srcDecoded = if (AxmlDecoder.isBinaryXml(srcBytes)) AxmlDecoder.decode(srcBytes) else String(srcBytes, Charsets.UTF_8)
-                                    val modDecoded = if (AxmlDecoder.isBinaryXml(modBytes)) AxmlDecoder.decode(modBytes) else String(modBytes, Charsets.UTF_8)
+                                    // A corrupt / unusual binary XML must never abort the whole comparison.
+                                    val srcDecoded = try {
+                                        if (AxmlDecoder.isBinaryXml(srcBytes)) AxmlDecoder.decode(srcBytes) else String(srcBytes, Charsets.UTF_8)
+                                    } catch (e: Throwable) { "<undecodable xml size=${srcBytes.size} crc=${srcEntry.crc}>" }
+                                    val modDecoded = try {
+                                        if (AxmlDecoder.isBinaryXml(modBytes)) AxmlDecoder.decode(modBytes) else String(modBytes, Charsets.UTF_8)
+                                    } catch (e: Throwable) { "<undecodable xml size=${modBytes.size} crc=${modEntry.crc}>" }
                                     if (areStringLinesEqual(srcDecoded, modDecoded, options)) {
                                         FileStatus.UNCHANGED
                                     } else {
                                         FileStatus.MODIFIED
                                     }
                                 } else if (path.lowercase().endsWith(".smali")) {
-                                    val srcLines = if (srcZip != null) srcZip.getInputStream(srcEntry).bufferedReader().readLines() else emptyList()
-                                    val modLines = if (modZip != null) modZip.getInputStream(modEntry).bufferedReader().readLines() else emptyList()
+                                    val srcLines = if (srcZip != null) srcZip.getInputStream(srcEntry).bufferedReader().use { it.readLines() } else emptyList()
+                                    val modLines = if (modZip != null) modZip.getInputStream(modEntry).bufferedReader().use { it.readLines() } else emptyList()
                                     val preSrc = DexParser.preprocessSmali(srcLines, dexOptions)
                                     val preMod = DexParser.preprocessSmali(modLines, dexOptions)
                                     if (areContentsEqual(preSrc, preMod, options)) {
@@ -319,8 +316,8 @@ object FileHelper {
                                 } else if (isBin) {
                                     FileStatus.MODIFIED
                                 } else {
-                                    val srcLines = if (srcZip != null) srcZip.getInputStream(srcEntry).bufferedReader().readLines() else emptyList()
-                                    val modLines = if (modZip != null) modZip.getInputStream(modEntry).bufferedReader().readLines() else emptyList()
+                                    val srcLines = if (srcZip != null) srcZip.getInputStream(srcEntry).bufferedReader().use { it.readLines() } else emptyList()
+                                    val modLines = if (modZip != null) modZip.getInputStream(modEntry).bufferedReader().use { it.readLines() } else emptyList()
                                     if (areContentsEqual(srcLines, modLines, options)) {
                                         FileStatus.UNCHANGED
                                     } else {
@@ -696,7 +693,7 @@ object FileHelper {
                         val file = File(destDir, entry.name)
                         // Safety check: prevent zip slip vulnerability
                         val canonicalPath = file.canonicalPath
-                        if (!canonicalPath.startsWith(destDir.canonicalPath)) {
+                        if (canonicalPath != destDir.canonicalPath && !canonicalPath.startsWith(destDir.canonicalPath + File.separator)) {
                             zipInputStream.closeEntry()
                             entry = zipInputStream.nextEntry
                             continue

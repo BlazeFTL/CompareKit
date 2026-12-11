@@ -99,17 +99,18 @@ object MyersDiff {
         } else if (subN > 0 && subM > 0) {
             // Myers Diff algorithm on the differing middle window
             val max = subN + subM
-            val maxD = minOf(max, 1500) // Memory safety limit against OOM on totally divergent files
-            val v = IntArray(2 * max + 1)
+            val maxD = minOf(max, 2000) // Limit for totally divergent files (trace memory is ~maxD^2 ints)
+            val off = max + 1
+            val v = IntArray(2 * max + 3)
             val trace = ArrayList<IntArray>()
 
             var found = false
             for (d in 0..maxD) {
-                val vCopy = v.clone()
-                trace.add(vCopy)
+                // Only the diagonals -d-1..d+1 can be read in later rounds / backtracking: keep just that slice.
+                trace.add(v.copyOfRange(off - d - 1, off + d + 2))
 
                 for (k in -d..d step 2) {
-                    val idx = k + max
+                    val idx = k + off
                     var x: Int
                     if (k == -d || (k != d && v[idx - 1] < v[idx + 1])) {
                         x = v[idx + 1]
@@ -143,15 +144,15 @@ object MyersDiff {
                 while (currX > 0 || currY > 0) {
                     if (d < 0) break
                     val k = currX - currY
-                    val idx = k + max
                     val vD = trace[d]
+                    val si = k + d + 1
 
-                    val kPrev = if (k == -d || (k != d && vD[idx - 1] < vD[idx + 1])) {
+                    val kPrev = if (k == -d || (k != d && vD[si - 1] < vD[si + 1])) {
                         k + 1
                     } else {
                         k - 1
                     }
-                    val prevX = vD[kPrev + max]
+                    val prevX = vD[kPrev + d + 1]
                     val prevY = prevX - kPrev
 
                     while (currX > prevX && currY > prevY) {
@@ -287,6 +288,8 @@ object MyersDiff {
         return if (postProcess) postProcessModifiedLines(finalResult) else finalResult
     }
 
+    private val WHITESPACE_REGEX = Regex("\\s+")
+
     private fun preprocess(line: String, options: DiffOptions): String {
         var res = line
         if (!options.matchCase) {
@@ -294,47 +297,115 @@ object MyersDiff {
         }
         if (options.ignoreWhitespace) {
             // Trim and replace multiple spaces/tabs with single space
-            res = res.trim().replace("\\s+".toRegex(), " ")
+            res = res.trim().replace(WHITESPACE_REGEX, " ")
         }
         return res
     }
 
-    private fun postProcessModifiedLines(items: List<DiffItem<String>>): List<DiffItem<String>> {
-        val result = ArrayList<DiffItem<String>>()
-        var i = 0
-        val size = items.size
+    private const val PAIR_MATCH_WINDOW = 8
+    private const val PAIR_MIN_SIMILARITY = 0.4f
 
+    /** Cheap similarity: shared prefix + shared suffix relative to the longer line. */
+    private fun lineSimilarity(a: String, b: String): Float {
+        val x = a.trim()
+        val y = b.trim()
+        val maxLen = maxOf(x.length, y.length)
+        if (maxLen == 0) return 1f
+        val minLen = minOf(x.length, y.length)
+        var p = 0
+        while (p < minLen && x[p] == y[p]) p++
+        var s = 0
+        while (s < minLen - p && x[x.length - 1 - s] == y[y.length - 1 - s]) s++
+        return (p + s).toFloat() / maxLen
+    }
+
+    /**
+     * Pairs lines of a DELETE run with lines of the INSERT run that follows it into MODIFIED pairs
+     * (original line, revised line). Previously only the LAST delete and the FIRST insert of a block
+     * were paired, which produced misleading "D D MODIFIED I I" output for multi-line changes.
+     */
+    private fun postProcessModifiedLines(items: List<DiffItem<String>>): List<DiffItem<String>> {
+        val result = ArrayList<DiffItem<String>>(items.size)
+        val size = items.size
+        var i = 0
         while (i < size) {
-            val current = items[i]
-            if (i < size - 1) {
-                val next = items[i + 1]
-                // Pair DELETE followed by INSERT as MODIFIED
-                if (current.type == DiffType.DELETE && next.type == DiffType.INSERT) {
-                    val subDiffs = computeIntraLineDiff(current.value, next.value)
-                    result.add(
-                        DiffItem(
-                            type = DiffType.MODIFIED,
-                            value = current.value, // Source version of modified line
-                            originalIndex = current.originalIndex,
-                            revisedIndex = null, // Set to null for original side of diff
-                            subHighlights = subDiffs.first // Highlights for original version
-                        )
-                    )
-                    result.add(
-                        DiffItem(
-                            type = DiffType.MODIFIED,
-                            value = next.value, // Revised version of modified line
-                            originalIndex = null, // Set to null for revised side of diff
-                            revisedIndex = next.revisedIndex,
-                            subHighlights = subDiffs.second // Highlights for revised version
-                        )
-                    )
-                    i += 2
-                    continue
+            if (items[i].type != DiffType.DELETE) {
+                result.add(items[i])
+                i++
+                continue
+            }
+            var j = i
+            while (j < size && items[j].type == DiffType.DELETE) j++
+            var k = j
+            while (k < size && items[k].type == DiffType.INSERT) k++
+            val nDel = j - i
+            val nIns = k - j
+            if (nIns == 0) {
+                for (t in i until j) result.add(items[t])
+                i = j
+                continue
+            }
+
+            val pairWith = IntArray(nDel) { -1 }
+            if (nDel == 1 && nIns == 1) {
+                pairWith[0] = 0
+            } else {
+                var lastIns = -1
+                for (d in 0 until nDel) {
+                    var best = -1
+                    var bestScore = PAIR_MIN_SIMILARITY - 0.001f
+                    val from = lastIns + 1
+                    val to = minOf(nIns - 1, from + PAIR_MATCH_WINDOW)
+                    var t = from
+                    while (t <= to) {
+                        val sc = lineSimilarity(items[i + d].value, items[j + t].value)
+                        if (sc > bestScore) {
+                            bestScore = sc
+                            best = t
+                        }
+                        t++
+                    }
+                    if (best >= 0) {
+                        pairWith[d] = best
+                        lastIns = best
+                    }
                 }
             }
-            result.add(current)
-            i++
+
+            var di = 0
+            var ii = 0
+            for (d in 0 until nDel) {
+                val t = pairWith[d]
+                if (t < 0) continue
+                while (di < d) { result.add(items[i + di]); di++ }
+                while (ii < t) { result.add(items[j + ii]); ii++ }
+                val cur = items[i + d]
+                val nxt = items[j + t]
+                val subDiffs = computeIntraLineDiff(cur.value, nxt.value)
+                result.add(
+                    DiffItem(
+                        type = DiffType.MODIFIED,
+                        value = cur.value,
+                        originalIndex = cur.originalIndex,
+                        revisedIndex = null,
+                        subHighlights = subDiffs.first
+                    )
+                )
+                result.add(
+                    DiffItem(
+                        type = DiffType.MODIFIED,
+                        value = nxt.value,
+                        originalIndex = null,
+                        revisedIndex = nxt.revisedIndex,
+                        subHighlights = subDiffs.second
+                    )
+                )
+                di = d + 1
+                ii = t + 1
+            }
+            while (di < nDel) { result.add(items[i + di]); di++ }
+            while (ii < nIns) { result.add(items[j + ii]); ii++ }
+            i = k
         }
         return result
     }

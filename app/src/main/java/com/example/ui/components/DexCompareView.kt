@@ -135,7 +135,7 @@ fun DexCompareView(
     }
 
     // 2. Build visible tree nodes from filtered classes list
-    val visibleNodes = remember(filteredClasses, expandedPaths) {
+    val allTreeNodes = remember(filteredClasses) {
         class TempNode(
             val fullPath: String,
             val name: String,
@@ -160,30 +160,26 @@ fun DexCompareView(
             }
         }
 
+        // Collapses single-child package chains (a.b.c) in one pass instead of restarting the walk per merge.
         fun compressTree(node: TempNode) {
-            node.children.values.forEach { compressTree(it) }
-
-            val childKeys = node.children.keys.toList()
-            for (key in childKeys) {
-                val child = node.children[key] ?: continue
-                if (!child.isLeaf && child.children.size == 1) {
-                    val grandChildKey = child.children.keys.first()
-                    val grandChild = child.children[grandChildKey] ?: continue
-                    if (!grandChild.isLeaf) {
-                        val mergedName = child.name + "." + grandChild.name
-                        val mergedNode = TempNode(
-                            fullPath = grandChild.fullPath,
-                            name = mergedName,
-                            isLeaf = false,
-                            classStatus = null,
-                            children = grandChild.children
-                        )
-                        node.children.remove(key)
-                        node.children[mergedName] = mergedNode
-                        compressTree(node)
-                        break
-                    }
+            for ((key, original) in node.children.entries.toList()) {
+                var child = original
+                while (!child.isLeaf && child.children.size == 1) {
+                    val grandChild = child.children.values.first()
+                    if (grandChild.isLeaf) break
+                    child = TempNode(
+                        fullPath = grandChild.fullPath,
+                        name = child.name + "." + grandChild.name,
+                        isLeaf = false,
+                        classStatus = null,
+                        children = grandChild.children
+                    )
                 }
+                if (child !== original) {
+                    node.children.remove(key)
+                    node.children[child.name] = child
+                }
+                compressTree(child)
             }
         }
 
@@ -229,20 +225,19 @@ fun DexCompareView(
 
         flattenTree(root, 0, "")
 
-        val visible = mutableListOf<DexTreeNode>()
-        for (node in allNodes) {
-            var isVisible = true
-            var p = node.parentPath
-            while (p.isNotEmpty()) {
-                if (!expandedPaths.contains(p)) {
-                    isVisible = false
-                    break
-                }
-                val parentNode = allNodes.firstOrNull { it.path == p }
-                p = parentNode?.parentPath ?: ""
-            }
-            if (isVisible) {
+        allNodes
+    }
+
+    // Visibility is derived in one linear pass (nodes are in pre-order, so parents come first).
+    val visibleNodes = remember(allTreeNodes, expandedPaths) {
+        val openPaths = HashSet<String>()
+        val visible = ArrayList<DexTreeNode>()
+        for (node in allTreeNodes) {
+            if (node.parentPath.isEmpty() || node.parentPath in openPaths) {
                 visible.add(node)
+                if (!node.isLeaf && expandedPaths.contains(node.path)) {
+                    openPaths.add(node.path)
+                }
             }
         }
         visible
@@ -252,19 +247,28 @@ fun DexCompareView(
         if (selectedClassForDetail != null) {
             val classStatus = selectedClassForDetail!!
 
-            val origText = remember(classStatus, dexCompareOptions) {
-                classStatus.originalClass?.toTextRepresentation(dexCompareOptions) ?: ""
+            val detailDiffOptions by viewModel.diffOptions.collectAsState()
+            val loadedDiff by produceState<List<com.example.diff.DiffItem<String>>?>(
+                initialValue = null,
+                classStatus,
+                dexCompareOptions,
+                detailDiffOptions
+            ) {
+                value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                    val origLines = classStatus.originalClass?.let {
+                        com.example.file.DexParser.preprocessSmali(
+                            it.toTextRepresentation(dexCompareOptions).lines(), dexCompareOptions
+                        )
+                    } ?: emptyList()
+                    val modLines = classStatus.modifiedClass?.let {
+                        com.example.file.DexParser.preprocessSmali(
+                            it.toTextRepresentation(dexCompareOptions).lines(), dexCompareOptions
+                        )
+                    } ?: emptyList()
+                    com.example.diff.MyersDiff.diff(origLines, modLines, detailDiffOptions)
+                }
             }
-            val modText = remember(classStatus, dexCompareOptions) {
-                classStatus.modifiedClass?.toTextRepresentation(dexCompareOptions) ?: ""
-            }
-
-            val origLines = remember(origText) { if (origText.isNotEmpty()) origText.split("\n") else emptyList() }
-            val modLines = remember(modText) { if (modText.isNotEmpty()) modText.split("\n") else emptyList() }
-
-            val diffLines = remember(origLines, modLines) {
-                com.example.diff.MyersDiff.diff(origLines, modLines, com.example.diff.DiffOptions())
-            }
+            val diffLines = loadedDiff ?: emptyList()
 
             var viewMode by remember { mutableStateOf(DiffViewMode.UNIFIED) }
             var lineWrapEnabled by remember { mutableStateOf(false) }
@@ -659,7 +663,11 @@ fun DexCompareView(
                         .weight(1f)
                         .fillMaxWidth()
                 ) {
-                    if (viewMode == DiffViewMode.UNIFIED) {
+                    if (loadedDiff == null) {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator()
+                        }
+                    } else if (viewMode == DiffViewMode.UNIFIED) {
                         UnifiedDiffView(
                             diffLines = diffLines,
                             filename = classStatus.className + ".smali",

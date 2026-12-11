@@ -133,10 +133,12 @@ fun SplitDiffView(
         ((digitCount * effectiveLineNumFontSize * 0.72f) + 6f).coerceAtLeast(10f).dp
     }
 
-    val charWidthDp = fontSizeSp * 0.62f
-    val computedHalfWidthDp = remember(maxLineLength, fontSizeSp, showLineNumbers, lineNumColWidth) {
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val charWidthDp = fontSizeSp * density.fontScale * 0.62f
+    val maxHalfWidthDp = 100_000f / density.density
+    val computedHalfWidthDp = remember(maxLineLength, charWidthDp, maxHalfWidthDp, showLineNumbers, lineNumColWidth) {
         val lineNumPadding = if (showLineNumbers) lineNumColWidth.value + 12f else 10f
-        ((maxLineLength * charWidthDp * 0.75f) + lineNumPadding).coerceAtLeast(280f)
+        ((maxLineLength * charWidthDp) + lineNumPadding + 8f).coerceIn(280f, maxHalfWidthDp)
     }
     val computedTotalWidthDp = (computedHalfWidthDp * 2).dp
 
@@ -303,93 +305,67 @@ fun SplitDiffView(
 }
 
 private fun buildSplitRows(diffLines: List<DiffItem<String>>): List<SplitDiffRow> {
-    if (diffLines.isEmpty()) return emptyList()
-
     val rows = ArrayList<SplitDiffRow>(diffLines.size)
     var rowIndex = 0
-    var i = 0
+    var lastOrig = -1
+    var lastRev = -1
 
-    var lastOrigIndex = -1
-    var lastRevIndex = -1
-
-    while (i < diffLines.size) {
-        val current = diffLines[i]
-
-        val bannerCount: Int
-        if (rowIndex == 0) {
-            val firstOrig = current.originalIndex ?: 0
-            val firstRev = current.revisedIndex ?: 0
-            bannerCount = maxOf(firstOrig, firstRev)
+    fun emit(left: DiffItem<String>?, right: DiffItem<String>?) {
+        val o = left?.originalIndex
+        val r = right?.revisedIndex
+        val banner = if (rowIndex == 0) {
+            maxOf(o ?: 0, r ?: 0)
         } else {
-            val origGap = if (current.originalIndex != null && lastOrigIndex != -1) {
-                current.originalIndex - lastOrigIndex - 1
-            } else 0
-            val revGap = if (current.revisedIndex != null && lastRevIndex != -1) {
-                current.revisedIndex - lastRevIndex - 1
-            } else 0
-            bannerCount = maxOf(origGap, revGap)
+            val og = if (o != null && lastOrig != -1) o - lastOrig - 1 else 0
+            val rg = if (r != null && lastRev != -1) r - lastRev - 1 else 0
+            maxOf(og, rg, 0)
         }
+        rows.add(SplitDiffRow(rowIndex, left, right, banner))
+        rowIndex++
+        if (o != null) lastOrig = o
+        if (r != null) lastRev = r
+    }
 
-        if (current.originalIndex != null) lastOrigIndex = current.originalIndex
-        if (current.revisedIndex != null) lastRevIndex = current.revisedIndex
-
-        when (current.type) {
+    val n = diffLines.size
+    var i = 0
+    while (i < n) {
+        val cur = diffLines[i]
+        when (cur.type) {
             DiffType.EQUAL -> {
-                rows.add(
-                    SplitDiffRow(
-                        rowIndex = rowIndex++,
-                        leftItem = current,
-                        rightItem = current,
-                        bannerCount = bannerCount
-                    )
-                )
-                i++
-            }
-            DiffType.DELETE -> {
-                if (i + 1 < diffLines.size && diffLines[i + 1].type == DiffType.INSERT) {
-                    val next = diffLines[i + 1]
-                    if (next.revisedIndex != null) lastRevIndex = next.revisedIndex
-                    rows.add(
-                        SplitDiffRow(
-                            rowIndex = rowIndex++,
-                            leftItem = current,
-                            rightItem = next,
-                            bannerCount = bannerCount
-                        )
-                    )
-                    i += 2
-                } else {
-                    rows.add(
-                        SplitDiffRow(
-                            rowIndex = rowIndex++,
-                            leftItem = current,
-                            rightItem = null,
-                            bannerCount = bannerCount
-                        )
-                    )
-                    i++
-                }
-            }
-            DiffType.INSERT -> {
-                rows.add(
-                    SplitDiffRow(
-                        rowIndex = rowIndex++,
-                        leftItem = null,
-                        rightItem = current,
-                        bannerCount = bannerCount
-                    )
-                )
+                emit(cur, cur)
                 i++
             }
             DiffType.MODIFIED -> {
-                rows.add(
-                    SplitDiffRow(
-                        rowIndex = rowIndex++,
-                        leftItem = current,
-                        rightItem = current,
-                        bannerCount = bannerCount
-                    )
-                )
+                // The engine emits a MODIFIED pair as two consecutive items: (original line, revised line).
+                val next = diffLines.getOrNull(i + 1)
+                if (cur.originalIndex != null && next != null && next.type == DiffType.MODIFIED &&
+                    next.originalIndex == null && next.revisedIndex != null
+                ) {
+                    emit(cur, next)
+                    i += 2
+                } else if (cur.originalIndex != null) {
+                    emit(cur, null)
+                    i++
+                } else {
+                    emit(null, cur)
+                    i++
+                }
+            }
+            DiffType.DELETE -> {
+                // A run of deletions followed by a run of insertions is shown side by side, row by row.
+                var j = i
+                while (j < n && diffLines[j].type == DiffType.DELETE) j++
+                var k = j
+                while (k < n && diffLines[k].type == DiffType.INSERT) k++
+                val nDel = j - i
+                val nIns = k - j
+                for (t in 0 until maxOf(nDel, nIns)) {
+                    emit(if (t < nDel) diffLines[i + t] else null, if (t < nIns) diffLines[j + t] else null)
+                }
+                i = k
+            }
+            DiffType.INSERT -> {
+                emit(null, cur)
                 i++
             }
         }

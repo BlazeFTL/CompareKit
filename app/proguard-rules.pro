@@ -1,36 +1,16 @@
-# Proguard Rules for CompareKit
+# Proguard / R8 rules for CompareKit (only used when the "optimize" option is on)
 
-# Jetpack Compose & Kotlin Coroutines
+# Jetpack Compose & Kotlin
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 -keepclassmembers class * {
     @androidx.compose.runtime.Composable *;
 }
 
-# Retrofit & OkHttp
--dontwarn okhttp3.**
--dontwarn okio.**
--dontwarn retrofit2.**
--keep class retrofit2.** { *; }
--keepclasseswithmembers class * {
-    @retrofit2.http.* <methods>;
-}
-
-# Moshi
--keep class com.squareup.moshi.** { *; }
--keepclasseswithmembers class * {
-    @com.squareup.moshi.* <methods>;
-}
--keep class * extends com.squareup.moshi.JsonAdapter { *; }
-
-# Room
--keep class * extends androidx.room.RoomDatabase
--dontwarn androidx.room.paging.**
-
-# Firebase
--keepattributes *Annotation*
--dontwarn com.google.firebase.**
--keep class com.google.firebase.** { *; }
-
-# App Models & Enums
+# Keep app code readable in crash reports and safe from reflection surprises.
+# The big savings come from shrinking the libraries (material-icons-extended, compose, ...).
 -keep class com.example.** { *; }
 -keepclassmembers enum * { *; }
+
+# Readable stack traces
+-keepattributes SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile

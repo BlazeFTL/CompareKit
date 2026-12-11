@@ -33,12 +33,11 @@ object SyntaxHighlighter {
     private val CODE_COMMENT_REGEX = "//.*|/\\*[^*]*\\*+(?:[^/*][^*]*\\*+)*/".toRegex()
 
     // Smali / Dex bytecode highlighters
-    private val SMALI_DIRECTIVE_REGEX = "\\.(method|end method|registers|locals|field|super|class|implements|source|annotation|end annotation|line|parameter|prologue|local|catch|catchall|array-data|end array-data|enum|restart local)\\b".toRegex()
-    private val SMALI_INSTRUCTION_REGEX = "\\b(invoke-virtual|invoke-direct|invoke-static|invoke-super|invoke-interface|invoke-custom|invoke-polymorphic|invoke-virtual/range|invoke-direct/range|invoke-static/range|invoke-super/range|invoke-interface/range|const-string|const-class|const-wide|const/4|const/16|const|const-wide/16|const-wide/32|const-wide/high16|const/high16|move-result|move-result-object|move-result-wide|move-exception|move|move/from16|move/16|move-wide|move-object|return|return-void|return-object|return-wide|if-eq|if-ne|if-lt|if-ge|if-gt|if-le|if-eqz|if-nez|if-ltz|if-gez|if-gtz|if-lez|goto|goto/16|goto/32|new-instance|new-array|check-cast|instance-of|array-length|fill-array-data|aget|aget-wide|aget-object|aget-boolean|aget-byte|aget-char|aget-short|aput|aput-wide|aput-object|aput-boolean|aput-byte|aput-char|aput-short|iget|iget-wide|iget-object|iget-boolean|iget-byte|iget-char|iget-short|iput|iput-wide|iput-object|iput-boolean|iput-byte|iput-char|iput-short|sget|sget-wide|sget-object|sget-boolean|sget-byte|sget-char|sget-short|sput|sput-wide|sput-object|sput-boolean|sput-byte|sput-char|sput-short|throw|monitor-enter|monitor-exit|packed-switch|sparse-switch|nop|public|private|protected|static|final|abstract|synthetic|native|synchronized|bridge|transient|volatile)\\b".toRegex()
-    private val SMALI_LABEL_REGEX = ":[a-zA-Z0-9_]+".toRegex()
-    private val SMALI_REGISTER_REGEX = "\\b[vp][0-9]+\\b".toRegex()
-    private val SMALI_COMMENT_REGEX = "#.*".toRegex()
-    private val SMALI_NUMBER_REGEX = "-?0x[0-9a-fA-F]+L?|-?\\d+L?".toRegex()
+    private val SMALI_MODIFIERS = hashSetOf(
+        "public", "private", "protected", "static", "final", "abstract", "synthetic", "native",
+        "synchronized", "bridge", "varargs", "transient", "volatile", "constructor", "interface",
+        "enum", "annotation", "strictfp", "declared-synchronized"
+    )
 
     fun getTargetExt(filename: String, sampleLines: List<String> = emptyList()): String? {
         val ext = filename.lowercase().substringAfterLast('.', "")
@@ -117,80 +116,172 @@ object SyntaxHighlighter {
         return highlightWithTargetExt(text, targetExt)
     }
 
+    private fun isWordChar(c: Char): Boolean = c.isLetterOrDigit() || c == '_' || c == '$'
+
+    /**
+     * Single pass smali lexer (no regex): directives, opcodes, modifiers, labels, registers,
+     * numbers, strings and comments. Much cheaper than the old giant alternation and highlights
+     * every opcode (move-result-object, add-int, if-eqz, ...) in full.
+     */
     private fun highlightSmali(text: String): AnnotatedString {
         if (text.isEmpty()) return AnnotatedString("")
-        val trimmed = text.trim()
-        if (trimmed.isEmpty()) return AnnotatedString(text)
+        val n = text.length
+        var s = 0
+        while (s < n && text[s].isWhitespace()) s++
+        if (s >= n) return AnnotatedString(text)
 
-        // Fast path for full line comments
-        if (trimmed.startsWith("#")) {
+        val keywordStyle = SpanStyle(color = KEYWORD_COLOR, fontWeight = FontWeight.Bold)
+
+        if (text[s] == '#') {
             return buildAnnotatedString {
                 append(text)
-                addStyle(SpanStyle(color = COMMENT_COLOR, fontFamily = FontFamily.Monospace), 0, text.length)
+                addStyle(SpanStyle(color = COMMENT_COLOR, fontFamily = FontFamily.Monospace), s, n)
             }
         }
 
-        val hasQuotes = '"' in text || '\'' in text
-        val hasHash = '#' in text
-        val stringMatches = if (hasQuotes) CODE_STRING_REGEX.findAll(text).toList() else emptyList()
-        val commentMatches = if (hasHash) SMALI_COMMENT_REGEX.findAll(text).toList() else emptyList()
-        val hasIgnore = stringMatches.isNotEmpty() || commentMatches.isNotEmpty()
-        val ignoreRanges = if (hasIgnore) stringMatches + commentMatches else emptyList()
+        // 1. Strings / char literals and the start of a trailing comment
+        var strStarts: IntArray? = null
+        var strCount = 0
+        var commentStart = -1
+        var i = 0
+        while (i < n) {
+            val c = text[i]
+            if (c == '"' || c == '\'') {
+                var j = i + 1
+                while (j < n && text[j] != c) {
+                    if (text[j] == '\\' && j + 1 < n) j++
+                    j++
+                }
+                val end = if (j < n) j + 1 else n
+                if (strStarts == null) strStarts = IntArray(16)
+                if (strCount * 2 + 2 > strStarts.size) strStarts = strStarts.copyOf(strStarts.size * 2)
+                strStarts[strCount * 2] = i
+                strStarts[strCount * 2 + 1] = end
+                strCount++
+                i = end
+                continue
+            }
+            if (c == '#') {
+                commentStart = i
+                break
+            }
+            i++
+        }
+        val limit = if (commentStart >= 0) commentStart else n
+        val ss = strStarts ?: IntArray(0)
 
         return buildAnnotatedString {
             append(text)
 
-            // Directives (.method, .registers, etc.) - skip if no dot
-            if ('.' in text) {
-                SMALI_DIRECTIVE_REGEX.findAll(text).forEach { match ->
-                    if (!hasIgnore || !isInsideRanges(match.range.first, ignoreRanges)) {
-                        addStyle(SpanStyle(color = KEYWORD_COLOR, fontWeight = FontWeight.Bold), match.range.first, match.range.last + 1)
+            // 2. First token: directive / label / opcode
+            var tokenEnd = s
+            if (text[s] == '.') {
+                while (tokenEnd < limit && !text[tokenEnd].isWhitespace()) tokenEnd++
+                var styledEnd = tokenEnd
+                if (text.startsWith(".end", s) && tokenEnd - s == 4) {
+                    var k = tokenEnd
+                    while (k < limit && text[k] == ' ') k++
+                    var e = k
+                    while (e < limit && !text[e].isWhitespace()) e++
+                    styledEnd = e
+                }
+                addStyle(keywordStyle, s, styledEnd)
+                // modifiers of .class / .method / .field / .param ... lines
+                var k = styledEnd
+                while (k < limit) {
+                    while (k < limit && text[k].isWhitespace()) k++
+                    var e = k
+                    while (e < limit && !text[e].isWhitespace()) e++
+                    if (e > k && text.substring(k, e) in SMALI_MODIFIERS) {
+                        addStyle(keywordStyle, k, e)
+                    } else {
+                        break
+                    }
+                    k = e
+                }
+                tokenEnd = styledEnd
+            } else if (text[s] == ':') {
+                while (tokenEnd < limit && !text[tokenEnd].isWhitespace()) tokenEnd++
+                addStyle(SpanStyle(color = TAG_COLOR, fontWeight = FontWeight.Medium), s, tokenEnd)
+            } else if (text[s] in 'a'..'z') {
+                var e = s
+                while (e < limit && (text[e] in 'a'..'z' || text[e] in '0'..'9' || text[e] == '-' || text[e] == '/')) e++
+                var after = e
+                while (after < limit && text[after] == ' ') after++
+                val isOpcode = (e >= limit || text[e] == ' ') && !(after < limit && text[after] == '=')
+                if (isOpcode) {
+                    addStyle(keywordStyle, s, e)
+                    tokenEnd = e
+                }
+            }
+
+            // 3. Remainder: labels, registers, numbers (skipping string literals)
+            var strIdx = 0
+            var p = tokenEnd
+            while (p < limit) {
+                if (strIdx < strCount && p == ss[strIdx * 2]) {
+                    val st = ss[strIdx * 2]
+                    val en = ss[strIdx * 2 + 1]
+                    addStyle(SpanStyle(color = STRING_COLOR), st, minOf(en, n))
+                    p = en
+                    strIdx++
+                    continue
+                }
+                val c = text[p]
+                val prev = if (p > 0) text[p - 1] else ' '
+                if (c == ':' && !isWordChar(prev) && prev != '>' && p + 1 < limit && text[p + 1] in 'a'..'z') {
+                    var e = p + 1
+                    while (e < limit && (text[e] in 'a'..'z' || text[e] in '0'..'9' || text[e] == '_')) e++
+                    // labels always end with _<index>; a field type like ":Ljava/lang/String;" does not
+                    if (text[e - 1] in '0'..'9' && text.substring(p + 1, e).contains('_')) {
+                        addStyle(SpanStyle(color = TAG_COLOR, fontWeight = FontWeight.Medium), p, e)
+                        p = e
+                        continue
+                    }
+                } else if ((c == 'v' || c == 'p') && !isWordChar(prev) && prev != '>' && prev != '/' && p + 1 < limit && text[p + 1] in '0'..'9') {
+                    var e = p + 1
+                    while (e < limit && text[e] in '0'..'9') e++
+                    if (e >= limit || !isWordChar(text[e])) {
+                        addStyle(SpanStyle(color = ATTR_COLOR, fontWeight = FontWeight.Normal), p, e)
+                        p = e
+                        continue
+                    }
+                } else if ((c in '0'..'9' || (c == '-' && p + 1 < limit && text[p + 1] in '0'..'9')) &&
+                    !isWordChar(prev) && prev != '/' && prev != '.' && prev != '>' && prev != ';'
+                ) {
+                    var e = p + (if (c == '-') 1 else 0)
+                    if (text.startsWith("0x", e) || text.startsWith("0X", e)) {
+                        e += 2
+                        while (e < limit && (text[e] in '0'..'9' || text[e] in 'a'..'f' || text[e] in 'A'..'F')) e++
+                    } else {
+                        while (e < limit && text[e] in '0'..'9') e++
+                        if (e + 1 < limit && text[e] == '.' && text[e + 1] in '0'..'9') {
+                            e++
+                            while (e < limit && text[e] in '0'..'9') e++
+                        }
+                    }
+                    if (e < limit && (text[e] == 't' || text[e] == 's' || text[e] == 'L' || text[e] == 'f') &&
+                        (e + 1 >= limit || !isWordChar(text[e + 1]))
+                    ) e++
+                    if (e >= limit || !isWordChar(text[e])) {
+                        addStyle(SpanStyle(color = NUMBER_COLOR), p, e)
+                        p = e
+                        continue
                     }
                 }
+                p++
             }
-
-            // Instructions (invoke-virtual, const-string, if-nez, etc.)
-            SMALI_INSTRUCTION_REGEX.findAll(text).forEach { match ->
-                if (!hasIgnore || !isInsideRanges(match.range.first, ignoreRanges)) {
-                    addStyle(SpanStyle(color = KEYWORD_COLOR, fontWeight = FontWeight.Bold), match.range.first, match.range.last + 1)
+            // strings that start before tokenEnd (rare) or were not reached
+            while (strIdx < strCount) {
+                val st = ss[strIdx * 2]
+                if (st >= tokenEnd) {
+                    addStyle(SpanStyle(color = STRING_COLOR), st, minOf(ss[strIdx * 2 + 1], n))
                 }
+                strIdx++
             }
 
-            // Labels (:label_1, :goto_0, etc.) - skip if no colon
-            if (':' in text) {
-                SMALI_LABEL_REGEX.findAll(text).forEach { match ->
-                    if (!hasIgnore || !isInsideRanges(match.range.first, ignoreRanges)) {
-                        addStyle(SpanStyle(color = TAG_COLOR, fontWeight = FontWeight.Medium), match.range.first, match.range.last + 1)
-                    }
-                }
-            }
-
-            // Registers (v0, v1, p0, p1, etc.) - skip if no v and no p
-            if ('v' in text || 'p' in text) {
-                SMALI_REGISTER_REGEX.findAll(text).forEach { match ->
-                    if (!hasIgnore || !isInsideRanges(match.range.first, ignoreRanges)) {
-                        addStyle(SpanStyle(color = ATTR_COLOR, fontWeight = FontWeight.Normal), match.range.first, match.range.last + 1)
-                    }
-                }
-            }
-
-            // Numbers & Hex - skip if no digit
-            if (text.any { it.isDigit() }) {
-                SMALI_NUMBER_REGEX.findAll(text).forEach { match ->
-                    if (!hasIgnore || !isInsideRanges(match.range.first, ignoreRanges)) {
-                        addStyle(SpanStyle(color = NUMBER_COLOR), match.range.first, match.range.last + 1)
-                    }
-                }
-            }
-
-            // String literals
-            stringMatches.forEach { match ->
-                addStyle(SpanStyle(color = STRING_COLOR), match.range.first, match.range.last + 1)
-            }
-
-            // Comments
-            commentMatches.forEach { match ->
-                addStyle(SpanStyle(color = COMMENT_COLOR, fontFamily = FontFamily.Monospace), match.range.first, match.range.last + 1)
+            if (commentStart >= 0) {
+                addStyle(SpanStyle(color = COMMENT_COLOR, fontFamily = FontFamily.Monospace), commentStart, n)
             }
         }
     }

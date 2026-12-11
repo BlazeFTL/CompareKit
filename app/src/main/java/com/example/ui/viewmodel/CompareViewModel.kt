@@ -336,7 +336,7 @@ class CompareViewModel : ViewModel() {
                                     sourceFile = file,
                                     retainBytesInClass = false
                                 )
-                                srcClasses.putAll(part)
+                                for ((cn, dc) in part) srcClasses.putIfAbsent(cn, dc) // first dex wins, like the runtime class loader
                             } catch (e: Exception) {
                                 // continue safely
                             }
@@ -360,7 +360,7 @@ class CompareViewModel : ViewModel() {
                                     sourceFile = file,
                                     retainBytesInClass = false
                                 )
-                                modClasses.putAll(part)
+                                for ((cn, dc) in part) modClasses.putIfAbsent(cn, dc)
                             } catch (e: Exception) {
                                 // continue safely
                             }
@@ -390,22 +390,11 @@ class CompareViewModel : ViewModel() {
 
                         val status = when {
                             srcCls != null && modCls != null -> {
-                                if (srcCls.signature == modCls.signature) {
-                                    FileStatus.UNCHANGED
-                                } else if (_diffOptions.value.ignoredLineKeywords.isNotEmpty()) {
-                                    try {
-                                        val srcText = srcCls.toTextRepresentation(opts)
-                                        val modText = modCls.toTextRepresentation(opts)
-                                        if (FileHelper.areStringLinesEqual(srcText, modText, _diffOptions.value)) {
-                                            FileStatus.UNCHANGED
-                                        } else {
-                                            FileStatus.MODIFIED
-                                        }
-                                    } catch (e: Throwable) {
-                                        FileStatus.MODIFIED
-                                    }
-                                } else {
+                                // Signature is only a pre-filter; the rendered smali decides.
+                                if (DexParser.isClassModified(srcCls, modCls, opts, _diffOptions.value)) {
                                     FileStatus.MODIFIED
+                                } else {
+                                    FileStatus.UNCHANGED
                                 }
                             }
                             srcCls != null -> FileStatus.DELETED
@@ -1267,8 +1256,12 @@ class CompareViewModel : ViewModel() {
         if (src.isDirectory) {
             dest.mkdirs()
             src.listFiles()?.forEach { child ->
-                val childDest = File(dest, child.name)
-                copyLocalFileOrDir(child, childDest)
+                if (child.isDirectory) {
+                    copyLocalFileOrDir(child, File(dest, child.name))
+                } else {
+                    // files go directly INTO dest (the old code nested them as dest/<name>/<name>)
+                    copyLocalFileOrDir(child, dest)
+                }
             }
         } else {
             val localTargetFile = File(dest, src.name)
@@ -1573,10 +1566,10 @@ class CompareViewModel : ViewModel() {
                         val opts = _dexCompareOptions.value
                         val (srcClasses, modClasses) = coroutineScope {
                             val srcDeferred = async(Dispatchers.Default) {
-                                if (srcBytes.isNotEmpty()) DexParser.parse(srcBytes, opts) else emptyMap()
+                                if (srcBytes.isNotEmpty()) DexParser.parse(srcBytes, opts, retainBytesInClass = true) else emptyMap()
                             }
                             val modDeferred = async(Dispatchers.Default) {
-                                if (modBytes.isNotEmpty()) DexParser.parse(modBytes, opts) else emptyMap()
+                                if (modBytes.isNotEmpty()) DexParser.parse(modBytes, opts, retainBytesInClass = true) else emptyMap()
                             }
                             Pair(srcDeferred.await(), modDeferred.await())
                         }
@@ -1588,22 +1581,10 @@ class CompareViewModel : ViewModel() {
 
                             val status = when {
                                 srcCls != null && modCls != null -> {
-                                    if (srcCls.signature == modCls.signature) {
-                                        DexStatus.UNCHANGED
-                                    } else if (_diffOptions.value.ignoredLineKeywords.isNotEmpty()) {
-                                        try {
-                                            val srcText = srcCls.toTextRepresentation(opts)
-                                            val modText = modCls.toTextRepresentation(opts)
-                                            if (FileHelper.areStringLinesEqual(srcText, modText, _diffOptions.value)) {
-                                                DexStatus.UNCHANGED
-                                            } else {
-                                                DexStatus.MODIFIED
-                                            }
-                                        } catch (e: Throwable) {
-                                            DexStatus.MODIFIED
-                                        }
-                                    } else {
+                                    if (DexParser.isClassModified(srcCls, modCls, opts, _diffOptions.value)) {
                                         DexStatus.MODIFIED
+                                    } else {
+                                        DexStatus.UNCHANGED
                                     }
                                 }
                                 srcCls != null -> DexStatus.DELETED
