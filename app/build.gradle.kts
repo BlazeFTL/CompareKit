@@ -1,3 +1,6 @@
+import java.io.StringReader
+import java.util.Properties
+
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.kotlin.compose)
@@ -11,7 +14,7 @@ val versionFileText = providers
   .fileContents(rootProject.layout.projectDirectory.file("version.properties"))
   .asText
   .orElse("")
-val versionProps = java.util.Properties().apply { load(java.io.StringReader(versionFileText.get())) }
+val versionProps = Properties().apply { load(StringReader(versionFileText.get())) }
 
 val appVersionName: String = providers.gradleProperty("versionName").orNull
   ?: versionProps.getProperty("VERSION_NAME")?.trim()
