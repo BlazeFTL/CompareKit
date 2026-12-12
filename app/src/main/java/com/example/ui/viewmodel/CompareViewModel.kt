@@ -378,47 +378,64 @@ class CompareViewModel : ViewModel() {
 
                     val allClassNames = (srcClasses.keys + modClasses.keys).sorted()
                     val totalClasses = allClassNames.size.coerceAtLeast(1)
-                    val virtualSmaliList = mutableListOf<FileCompareStatus>()
+                    // Classes are verified in parallel (each differing class is rendered to smali and compared).
+                    val results = arrayOfNulls<FileCompareStatus>(allClassNames.size)
+                    val processed = java.util.concurrent.atomic.AtomicInteger(0)
+                    val workers = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
+                    val diffOpts = _diffOptions.value
+                    kotlinx.coroutines.coroutineScope {
+                        val jobs = (0 until workers).map { w ->
+                            async(Dispatchers.Default) {
+                                var idx = w
+                                while (idx < allClassNames.size) {
+                                    val className = allClassNames[idx]
+                                    val srcCls = srcClasses[className]
+                                    val modCls = modClasses[className]
 
-                    for ((idx, className) in allClassNames.withIndex()) {
-                        if (idx % 200 == 0 || idx == allClassNames.size - 1) {
-                            _compareProgress.value = 0.85f + (idx.toFloat() / totalClasses) * 0.15f
-                        }
+                                    var sizeOrig = 0L
+                                    var sizeMod = 0L
+                                    val status = when {
+                                        srcCls != null && modCls != null -> {
+                                            val sizes = DexParser.classModifiedSizes(srcCls, modCls, opts, diffOpts)
+                                            if (sizes != null) {
+                                                sizeOrig = sizes.first.toLong()
+                                                sizeMod = sizes.second.toLong()
+                                                FileStatus.MODIFIED
+                                            } else {
+                                                FileStatus.UNCHANGED
+                                            }
+                                        }
+                                        srcCls != null -> {
+                                            sizeOrig = try { srcCls.toTextRepresentation(opts).length.toLong() } catch (e: Throwable) { 0L }
+                                            FileStatus.DELETED
+                                        }
+                                        else -> {
+                                            sizeMod = try { modCls!!.toTextRepresentation(opts).length.toLong() } catch (e: Throwable) { 0L }
+                                            FileStatus.ADDED
+                                        }
+                                    }
 
-                        val srcCls = srcClasses[className]
-                        val modCls = modClasses[className]
-
-                        val status = when {
-                            srcCls != null && modCls != null -> {
-                                // Signature is only a pre-filter; the rendered smali decides.
-                                if (DexParser.isClassModified(srcCls, modCls, opts, _diffOptions.value)) {
-                                    FileStatus.MODIFIED
-                                } else {
-                                    FileStatus.UNCHANGED
+                                    // For DEX bytecode comparisons, show only Modified, Added, and Deleted classes
+                                    if (status != FileStatus.UNCHANGED) {
+                                        results[idx] = FileCompareStatus(
+                                            relativePath = className.replace('.', '/') + ".smali",
+                                            status = status,
+                                            sizeOriginal = sizeOrig,
+                                            sizeModified = sizeMod,
+                                            isBinary = false
+                                        )
+                                    }
+                                    val done = processed.incrementAndGet()
+                                    if (done % 100 == 0 || done == allClassNames.size) {
+                                        _compareProgress.value = 0.85f + (done.toFloat() / totalClasses) * 0.15f
+                                    }
+                                    idx += workers
                                 }
                             }
-                            srcCls != null -> FileStatus.DELETED
-                            else -> FileStatus.ADDED
                         }
-
-                        // For DEX bytecode comparisons, show only Modified, Added, and Deleted classes
-                        if (status != FileStatus.UNCHANGED) {
-                            val virtualPath = className.replace('.', '/') + ".smali"
-
-                            val sizeOrig = (srcCls?.methods?.size?.toLong() ?: 0L) * 120L + (srcCls?.fields?.size?.toLong() ?: 0L) * 40L
-                            val sizeMod = (modCls?.methods?.size?.toLong() ?: 0L) * 120L + (modCls?.fields?.size?.toLong() ?: 0L) * 40L
-
-                            virtualSmaliList.add(
-                                FileCompareStatus(
-                                    relativePath = virtualPath,
-                                    status = status,
-                                    sizeOriginal = sizeOrig,
-                                    sizeModified = sizeMod,
-                                    isBinary = false
-                                )
-                            )
-                        }
+                        jobs.forEach { it.await() }
                     }
+                    val virtualSmaliList = results.filterNotNull()
 
                     _fileList.value = virtualSmaliList
                     _searchQuery.value = ""
@@ -623,58 +640,86 @@ class CompareViewModel : ViewModel() {
         refreshExplorer()
     }
 
+    private var explorerJob: kotlinx.coroutines.Job? = null
+
+    private class ExplorerEntry(
+        val file: File,
+        val isDir: Boolean,
+        val nameLower: String,
+        val extLower: String,
+        val size: Long,
+        val modified: Long
+    )
+
+    private val explorerHiddenExtensions = hashSetOf(
+        "jpg", "jpeg", "png", "gif", "bmp", "webp",
+        "mp4", "mkv", "avi", "mov", "mp3", "wav", "flac", "ogg",
+        "pdf", "ttf", "otf", "woff", "woff2", "exe", "dmg", "iso"
+    )
+
+    /**
+     * Lists + sorts off the UI thread. File.length()/lastModified() are read ONCE per file
+     * (the old comparator did a syscall per comparison on the main thread: slow / ANR in big folders).
+     */
     fun refreshExplorer() {
         val current = _currentExplorerDir.value ?: return
-        try {
-            if (current.exists() && current.isDirectory) {
-                val effectiveSortMode = folderSpecificSort[current.absolutePath] ?: _globalExplorerSortMode.value
-                _explorerSortMode.value = effectiveSortMode
+        val effectiveSortMode = folderSpecificSort[current.absolutePath] ?: _globalExplorerSortMode.value
+        _explorerSortMode.value = effectiveSortMode
+        val query = _explorerSearchQuery.value.trim().lowercase()
 
-                val files = current.listFiles()?.toList() ?: emptyList()
-                val query = _explorerSearchQuery.value.trim().lowercase()
+        explorerJob?.cancel()
+        explorerJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (!(current.exists() && current.isDirectory)) {
+                    _explorerFilesList.value = emptyList()
+                    return@launch
+                }
+                val needsSize = effectiveSortMode == ExplorerSortMode.SIZE_ASC || effectiveSortMode == ExplorerSortMode.SIZE_DESC
+                val needsDate = effectiveSortMode == ExplorerSortMode.DATE_ASC || effectiveSortMode == ExplorerSortMode.DATE_DESC
 
-                val filtered = files.filter { file ->
+                val entries = ArrayList<ExplorerEntry>()
+                for (file in current.listFiles() ?: emptyArray()) {
                     val nameLower = file.name.lowercase()
-                    if (nameLower == "dex_cache" || nameLower == "comparekit_dex_cache") {
-                        return@filter false
-                    }
-                    val passesType = if (file.isDirectory) true
-                    else {
-                        val ext = file.extension.lowercase()
-                        ext !in setOf(
-                            "jpg", "jpeg", "png", "gif", "bmp", "webp",
-                            "mp4", "mkv", "avi", "mov", "mp3", "wav", "flac", "ogg",
-                            "pdf", "ttf", "otf", "woff", "woff2", "exe", "dmg", "iso"
+                    if (nameLower == "dex_cache" || nameLower == "comparekit_dex_cache") continue
+                    val isDir = file.isDirectory
+                    val ext = if (isDir) "" else file.extension.lowercase()
+                    if (!isDir && ext in explorerHiddenExtensions) continue
+                    if (query.isNotEmpty() && !nameLower.contains(query)) continue
+                    entries.add(
+                        ExplorerEntry(
+                            file = file,
+                            isDir = isDir,
+                            nameLower = nameLower,
+                            extLower = ext,
+                            size = if (needsSize && !isDir) file.length() else 0L,
+                            modified = if (needsDate) file.lastModified() else 0L
                         )
-                    }
-                    val passesSearch = if (query.isEmpty()) true else file.name.lowercase().contains(query)
-                    passesType && passesSearch
+                    )
                 }
 
-                // Sort: Folders ALWAYS pinned at the top, then sorted according to effectiveSortMode
-                _explorerFilesList.value = filtered.sortedWith(
-                    Comparator { a, b ->
-                        if (a.isDirectory && !b.isDirectory) return@Comparator -1
-                        if (!a.isDirectory && b.isDirectory) return@Comparator 1
-                        when (effectiveSortMode) {
-                            ExplorerSortMode.NAME_ASC -> a.name.compareTo(b.name, ignoreCase = true)
-                            ExplorerSortMode.NAME_DESC -> b.name.compareTo(a.name, ignoreCase = true)
-                            ExplorerSortMode.SIZE_DESC -> b.length().compareTo(a.length())
-                            ExplorerSortMode.SIZE_ASC -> a.length().compareTo(b.length())
-                            ExplorerSortMode.DATE_DESC -> b.lastModified().compareTo(a.lastModified())
-                            ExplorerSortMode.DATE_ASC -> a.lastModified().compareTo(b.lastModified())
-                            ExplorerSortMode.TYPE -> {
-                                val extComp = a.extension.compareTo(b.extension, ignoreCase = true)
-                                if (extComp != 0) extComp else a.name.compareTo(b.name, ignoreCase = true)
-                            }
+                // Folders ALWAYS pinned at the top, then sorted according to effectiveSortMode
+                entries.sortWith(Comparator { a, b ->
+                    if (a.isDir && !b.isDir) return@Comparator -1
+                    if (!a.isDir && b.isDir) return@Comparator 1
+                    when (effectiveSortMode) {
+                        ExplorerSortMode.NAME_ASC -> a.nameLower.compareTo(b.nameLower)
+                        ExplorerSortMode.NAME_DESC -> b.nameLower.compareTo(a.nameLower)
+                        ExplorerSortMode.SIZE_DESC -> b.size.compareTo(a.size)
+                        ExplorerSortMode.SIZE_ASC -> a.size.compareTo(b.size)
+                        ExplorerSortMode.DATE_DESC -> b.modified.compareTo(a.modified)
+                        ExplorerSortMode.DATE_ASC -> a.modified.compareTo(b.modified)
+                        ExplorerSortMode.TYPE -> {
+                            val extComp = a.extLower.compareTo(b.extLower)
+                            if (extComp != 0) extComp else a.nameLower.compareTo(b.nameLower)
                         }
                     }
-                )
-            } else {
-                _explorerFilesList.value = emptyList()
+                })
+                _explorerFilesList.value = entries.map { it.file }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _errorMessage.value = "Failed to list folder contents: ${e.localizedMessage}"
             }
-        } catch (e: Exception) {
-            _errorMessage.value = "Failed to list folder contents: ${e.localizedMessage}"
         }
     }
 
@@ -1306,6 +1351,12 @@ class CompareViewModel : ViewModel() {
         _isTextComparison.value = false
         _textComparisonOriginal.value = ""
         _textComparisonModified.value = ""
+
+        // never reuse the resource-id maps of an earlier APK comparison (compareZipFiles sets them again)
+        AxmlDecoder.sourceIdNames = emptyMap()
+        AxmlDecoder.modifiedIdNames = emptyMap()
+        AxmlDecoder.sourceZipPath = ""
+        AxmlDecoder.modifiedZipPath = ""
 
         comparisonJob?.cancel()
         comparisonJob = viewModelScope.launch {
@@ -2655,7 +2706,15 @@ class CompareViewModel : ViewModel() {
 
     override fun onCleared() {
         super.onCleared()
-        cleanupTempFiles()
+        // viewModelScope is already cancelled here, so cleanupTempFiles() would never run: use a plain thread.
+        val dirs = try { ArrayList(tempDirsToCleanup) } catch (e: Exception) { ArrayList<File>() }
+        tempDirsToCleanup.clear()
+        Thread {
+            dirs.forEach { dir ->
+                try { if (dir.exists()) dir.deleteRecursively() } catch (e: Exception) { }
+            }
+            DexStorageManager.clearCache()
+        }.start()
     }
 
     fun cleanupTempFiles() {

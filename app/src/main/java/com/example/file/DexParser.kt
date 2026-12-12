@@ -2217,14 +2217,28 @@ object DexParser {
         mod: DexClass,
         options: DexCompareOptions,
         diffOptions: com.example.diff.DiffOptions? = null
-    ): Boolean {
-        if (src.signature == mod.signature) return false
+    ): Boolean = classModifiedSizes(src, mod, options, diffOptions) != null
+
+    /**
+     * null = the classes are equivalent. Otherwise the length of the rendered smali of both classes
+     * (real numbers for the file list). The class signature is only a fast pre-filter.
+     */
+    fun classModifiedSizes(
+        src: DexClass,
+        mod: DexClass,
+        options: DexCompareOptions,
+        diffOptions: com.example.diff.DiffOptions? = null
+    ): Pair<Int, Int>? {
+        if (src.signature == mod.signature) return null
         return try {
-            val a = preprocessSmali(src.toTextRepresentation(options).lines(), options)
-            val b = preprocessSmali(mod.toTextRepresentation(options).lines(), options)
-            !FileHelper.areContentsEqual(a, b, diffOptions ?: com.example.diff.DiffOptions())
+            val textA = src.toTextRepresentation(options)
+            val textB = mod.toTextRepresentation(options)
+            val a = preprocessSmali(textA.lines(), options)
+            val b = preprocessSmali(textB.lines(), options)
+            if (FileHelper.areContentsEqual(a, b, diffOptions ?: com.example.diff.DiffOptions())) null
+            else Pair(textA.length, textB.length)
         } catch (e: Throwable) {
-            true
+            Pair(0, 0)
         }
     }
 

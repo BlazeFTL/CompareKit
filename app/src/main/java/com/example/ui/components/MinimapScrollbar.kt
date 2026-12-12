@@ -88,9 +88,13 @@ fun <T> MinimapScrollbar(
         result
     }
 
+    // The drawn track is inset by 4.dp top and bottom; map touches onto that inner area
+    val trackPaddingPx = with(androidx.compose.ui.platform.LocalDensity.current) { 4.dp.toPx() }
+
     val scrollToList: (Float) -> Unit = { yOffset ->
         if (trackHeight > 0 && items.isNotEmpty()) {
-            val ratio = (yOffset / trackHeight).coerceIn(0f, 1f)
+            val inner = (trackHeight - 2 * trackPaddingPx).coerceAtLeast(1f)
+            val ratio = ((yOffset - trackPaddingPx) / inner).coerceIn(0f, 1f)
             val targetIndex = (ratio * items.size).toInt().coerceIn(0, items.size - 1)
             scrollJob?.cancel()
             scrollJob = coroutineScope.launch {
