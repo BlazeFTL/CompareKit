@@ -36,6 +36,25 @@ object AxmlDecoder {
     private const val TYPE_INT_COLOR_ARGB4 = 0x1e
     private const val TYPE_INT_COLOR_RGB4 = 0x1f
 
+    /**
+     * Resource id -> "type/name" of the source / modified APK (filled from resources.arsc before an APK
+     * comparison). Ids shift between builds, so printing names avoids noisy false differences.
+     */
+    @Volatile var sourceIdNames: Map<Int, String> = emptyMap()
+    @Volatile var modifiedIdNames: Map<Int, String> = emptyMap()
+    @Volatile var sourceZipPath: String = ""
+    @Volatile var modifiedZipPath: String = ""
+
+    /** Id map belonging to a given APK/zip file of the running comparison (empty for unrelated zips). */
+    fun idsForZip(zipFile: File): Map<Int, String> {
+        val path = zipFile.absolutePath
+        return when {
+            path == sourceZipPath -> sourceIdNames
+            path == modifiedZipPath -> modifiedIdNames
+            else -> emptyMap()
+        }
+    }
+
     private val DIMENSION_UNITS = arrayOf("px", "dp", "sp", "pt", "in", "mm")
     private val FRACTION_UNITS = arrayOf("%", "%p")
 
@@ -136,16 +155,26 @@ object AxmlDecoder {
         return type == RES_XML_TYPE
     }
 
-    fun decode(file: File): String {
+    fun decode(file: File): String = decode(file, emptyMap())
+
+    fun decode(file: File, isSource: Boolean): String =
+        decode(file, if (isSource) sourceIdNames else modifiedIdNames)
+
+    fun decode(file: File, ids: Map<Int, String>): String {
         return try {
             val bytes = file.readBytes()
-            decode(bytes)
+            decode(bytes, ids)
         } catch (e: Exception) {
             "<!-- Failed to decode binary XML: ${e.message} -->\n"
         }
     }
 
-    fun decode(bytes: ByteArray): String {
+    fun decode(bytes: ByteArray): String = decode(bytes, emptyMap())
+
+    fun decode(bytes: ByteArray, isSource: Boolean): String =
+        decode(bytes, if (isSource) sourceIdNames else modifiedIdNames)
+
+    fun decode(bytes: ByteArray, ids: Map<Int, String>): String {
         if (!isBinaryXml(bytes)) {
             return try {
                 String(bytes, Charsets.UTF_8)
@@ -313,7 +342,8 @@ object AxmlDecoder {
                                 dataType = valDataType,
                                 data = valData,
                                 rawValueIndex = attrRawValIdx,
-                                stringPool = stringPool
+                                stringPool = stringPool,
+                                ids = ids
                             )
 
                             output.append(" $attrPrefix$attrName=\"$attrValue\"")
@@ -366,7 +396,8 @@ object AxmlDecoder {
         dataType: Int,
         data: Int,
         rawValueIndex: Int,
-        stringPool: StringPool?
+        stringPool: StringPool?,
+        ids: Map<Int, String>
     ): String {
         if (rawValueIndex >= 0) {
             val raw = stringPool?.getString(rawValueIndex)
@@ -378,9 +409,9 @@ object AxmlDecoder {
                 val str = stringPool?.getString(data) ?: ""
                 escapeXml(str)
             }
-            TYPE_ATTRIBUTE -> "?0x${Integer.toHexString(data)}"
+            TYPE_ATTRIBUTE -> ids[data]?.let { "?$it" } ?: "?0x${Integer.toHexString(data)}"
             TYPE_REFERENCE -> {
-                if (data == 0) "@null" else "@0x${Integer.toHexString(data)}"
+                if (data == 0) "@null" else ids[data]?.let { "@$it" } ?: "@0x${Integer.toHexString(data)}"
             }
             TYPE_INT_BOOLEAN -> if (data != 0) "true" else "false"
             TYPE_INT_HEX -> "0x${Integer.toHexString(data)}"
@@ -389,12 +420,12 @@ object AxmlDecoder {
             TYPE_DIMENSION -> {
                 val value = complexToFloat(data)
                 val unit = DIMENSION_UNITS.getOrElse(data and 0x0F) { "" }
-                "${String.format(java.util.Locale.US, "%.1f", value).removeSuffix(".0")}$unit"
+                "${fmtComplex(value)}$unit"
             }
             TYPE_FRACTION -> {
                 val value = complexToFloat(data) * 100f
                 val unit = FRACTION_UNITS.getOrElse(data and 0x0F) { "" }
-                "${String.format(java.util.Locale.US, "%.1f", value).removeSuffix(".0")}$unit"
+                "${fmtComplex(value)}$unit"
             }
             TYPE_INT_COLOR_ARGB8 -> String.format("#%08X", data)
             TYPE_INT_COLOR_RGB8 -> String.format("#%06X", data and 0xFFFFFF)
@@ -403,6 +434,11 @@ object AxmlDecoder {
             TYPE_NULL -> ""
             else -> if (data != 0) "0x${Integer.toHexString(data)}" else ""
         }
+    }
+
+    private fun fmtComplex(v: Float): String {
+        val s = String.format(java.util.Locale.US, "%.4f", v)
+        return s.trimEnd('0').trimEnd('.').ifEmpty { "0" }
     }
 
     private fun complexToFloat(complex: Int): Float {

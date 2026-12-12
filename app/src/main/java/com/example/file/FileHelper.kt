@@ -203,7 +203,7 @@ object FileHelper {
                 if (entry != null) {
                     val bytes = zip.getInputStream(entry).use { it.readBytes() }
                     if (clean.lowercase().endsWith(".xml") && AxmlDecoder.isBinaryXml(bytes)) {
-                        AxmlDecoder.decode(bytes).lines()
+                        AxmlDecoder.decode(bytes, AxmlDecoder.idsForZip(zipFile)).lines()
                     } else {
                         String(bytes, Charsets.UTF_8).lines()
                     }
@@ -211,6 +211,15 @@ object FileHelper {
             }
         } catch (e: Exception) {
             null
+        }
+    }
+
+    private fun loadResourceIdNames(zipFile: File): Map<Int, String> {
+        val bytes = getZipEntryBytes(zipFile, "resources.arsc") ?: return emptyMap()
+        return try {
+            ArscParser.buildIdNameMap(bytes)
+        } catch (e: Throwable) {
+            emptyMap()
         }
     }
 
@@ -228,6 +237,12 @@ object FileHelper {
 
         val srcEntries = mutableMapOf<String, ZipEntry>()
         val modEntries = mutableMapOf<String, ZipEntry>()
+
+        // Resource ids shift between builds: let the XML decoder print @string/name instead of @0x7f...
+        AxmlDecoder.sourceIdNames = loadResourceIdNames(srcZipFile)
+        AxmlDecoder.modifiedIdNames = loadResourceIdNames(modZipFile)
+        AxmlDecoder.sourceZipPath = srcZipFile.absolutePath
+        AxmlDecoder.modifiedZipPath = modZipFile.absolutePath
 
         try {
             ZipFile(srcZipFile).use { zip ->
@@ -293,10 +308,10 @@ object FileHelper {
                                     val modBytes = if (modZip != null) modZip.getInputStream(modEntry).use { it.readBytes() } else ByteArray(0)
                                     // A corrupt / unusual binary XML must never abort the whole comparison.
                                     val srcDecoded = try {
-                                        if (AxmlDecoder.isBinaryXml(srcBytes)) AxmlDecoder.decode(srcBytes) else String(srcBytes, Charsets.UTF_8)
+                                        if (AxmlDecoder.isBinaryXml(srcBytes)) AxmlDecoder.decode(srcBytes, true) else String(srcBytes, Charsets.UTF_8)
                                     } catch (e: Throwable) { "<undecodable xml size=${srcBytes.size} crc=${srcEntry.crc}>" }
                                     val modDecoded = try {
-                                        if (AxmlDecoder.isBinaryXml(modBytes)) AxmlDecoder.decode(modBytes) else String(modBytes, Charsets.UTF_8)
+                                        if (AxmlDecoder.isBinaryXml(modBytes)) AxmlDecoder.decode(modBytes, false) else String(modBytes, Charsets.UTF_8)
                                     } catch (e: Throwable) { "<undecodable xml size=${modBytes.size} crc=${modEntry.crc}>" }
                                     if (areStringLinesEqual(srcDecoded, modDecoded, options)) {
                                         FileStatus.UNCHANGED
@@ -432,10 +447,10 @@ object FileHelper {
             if (srcBytes.contentEquals(modBytes)) return true
             if (!isBinary) {
                 val srcText = if (srcEntry.name.lowercase().endsWith(".xml") && AxmlDecoder.isBinaryXml(srcBytes)) {
-                    AxmlDecoder.decode(srcBytes)
+                    AxmlDecoder.decode(srcBytes, true)
                 } else String(srcBytes, Charsets.UTF_8)
                 val modText = if (modEntry.name.lowercase().endsWith(".xml") && AxmlDecoder.isBinaryXml(modBytes)) {
-                    AxmlDecoder.decode(modBytes)
+                    AxmlDecoder.decode(modBytes, false)
                 } else String(modBytes, Charsets.UTF_8)
                 areContentsEqual(srcText.lines(), modText.lines(), options)
             } else false
@@ -490,12 +505,12 @@ object FileHelper {
                             }
                         } else {
                             var srcLines = if (path.lowercase().endsWith(".xml") && (AxmlDecoder.isBinaryXml(srcFile) || AxmlDecoder.isBinaryXml(modFile))) {
-                                AxmlDecoder.decode(srcFile).lines()
+                                AxmlDecoder.decode(srcFile, true).lines()
                             } else {
                                 srcFile.readLines()
                             }
                             var modLines = if (path.lowercase().endsWith(".xml") && (AxmlDecoder.isBinaryXml(srcFile) || AxmlDecoder.isBinaryXml(modFile))) {
-                                AxmlDecoder.decode(modFile).lines()
+                                AxmlDecoder.decode(modFile, false).lines()
                             } else {
                                 modFile.readLines()
                             }
@@ -610,10 +625,10 @@ object FileHelper {
                 areBinaryFilesEqual(srcFile, modFile)
             } else {
                 val srcLines = if (srcFile.name.lowercase().endsWith(".xml") && AxmlDecoder.isBinaryXml(srcFile)) {
-                    AxmlDecoder.decode(srcFile).lines()
+                    AxmlDecoder.decode(srcFile, true).lines()
                 } else srcFile.readLines()
                 val modLines = if (modFile.name.lowercase().endsWith(".xml") && AxmlDecoder.isBinaryXml(modFile)) {
-                    AxmlDecoder.decode(modFile).lines()
+                    AxmlDecoder.decode(modFile, false).lines()
                 } else modFile.readLines()
                 areContentsEqual(srcLines, modLines, options)
             }

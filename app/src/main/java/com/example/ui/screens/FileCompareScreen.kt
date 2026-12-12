@@ -133,10 +133,13 @@ fun FileCompareScreen(
         val afterKeywordFilter = if (hiddenLineKeywords.isEmpty()) {
             diffLines
         } else {
-            diffLines.filter { item ->
-                val lineContent = item.value
-                !hiddenLineKeywords.any { kw ->
-                    kw.isNotBlank() && lineContent.contains(kw.trim(), ignoreCase = true)
+            val keywords = hiddenLineKeywords.filter { it.isNotBlank() }.map { it.trim() }
+            if (keywords.isEmpty()) {
+                diffLines
+            } else {
+                diffLines.filter { item ->
+                    val lineContent = item.value
+                    !keywords.any { kw -> lineContent.contains(kw, ignoreCase = true) }
                 }
             }
         }
@@ -213,11 +216,17 @@ fun FileCompareScreen(
     }
 
     // Find line indices of all search matches
-    val searchMatchLineIndices = remember(effectiveDiffLines, fileSearchQuery) {
-        if (fileSearchQuery.isBlank()) emptyList<Int>()
-        else {
-            effectiveDiffLines.indices.filter { idx ->
-                effectiveDiffLines[idx].value.contains(fileSearchQuery, ignoreCase = true)
+    // Computed off the UI thread: scanning 100k+ lines on every keystroke used to freeze typing.
+    val searchMatchLineIndices by produceState<List<Int>>(emptyList(), effectiveDiffLines, fileSearchQuery) {
+        value = emptyList()
+        if (fileSearchQuery.isNotBlank()) {
+            val query = fileSearchQuery
+            value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                val out = ArrayList<Int>()
+                for (idx in effectiveDiffLines.indices) {
+                    if (effectiveDiffLines[idx].value.contains(query, ignoreCase = true)) out.add(idx)
+                }
+                out
             }
         }
     }
@@ -225,7 +234,8 @@ fun FileCompareScreen(
     var currentSearchMatchPointer by remember { mutableStateOf(-1) }
 
     // Reset search pointer on search query or file change
-    LaunchedEffect(fileSearchQuery, selectedFile) {
+    // (keyed on the result list as well: matches are now computed asynchronously)
+    LaunchedEffect(fileSearchQuery, selectedFile, searchMatchLineIndices) {
         currentSearchMatchPointer = if (searchMatchLineIndices.isNotEmpty()) 0 else -1
     }
 

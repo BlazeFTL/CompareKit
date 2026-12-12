@@ -1082,6 +1082,11 @@ class CompareViewModel : ViewModel() {
     }
 
     fun performComparison(context: Context) {
+        // stale resource-id maps of a previous APK comparison must never leak into this one
+        AxmlDecoder.sourceIdNames = emptyMap()
+        AxmlDecoder.modifiedIdNames = emptyMap()
+        AxmlDecoder.sourceZipPath = ""
+        AxmlDecoder.modifiedZipPath = ""
         val srcFile = _sourceFile.value ?: return
         val modFile = _modifiedFile.value ?: return
 
@@ -1606,10 +1611,10 @@ class CompareViewModel : ViewModel() {
                         val isSrcBin = AxmlDecoder.isBinaryXml(srcBytes)
                         val isModBin = AxmlDecoder.isBinaryXml(modBytes)
                         val srcDecoded = if (srcBytes.isNotEmpty()) {
-                            if (isSrcBin) AxmlDecoder.decode(srcBytes) else String(srcBytes, Charsets.UTF_8)
+                            if (isSrcBin) AxmlDecoder.decode(srcBytes, true) else String(srcBytes, Charsets.UTF_8)
                         } else ""
                         val modDecoded = if (modBytes.isNotEmpty()) {
-                            if (isModBin) AxmlDecoder.decode(modBytes) else String(modBytes, Charsets.UTF_8)
+                            if (isModBin) AxmlDecoder.decode(modBytes, false) else String(modBytes, Charsets.UTF_8)
                         } else ""
                         var srcLines = if (srcDecoded.isNotEmpty()) srcDecoded.lines() else emptyList()
                         var modLines = if (modDecoded.isNotEmpty()) modDecoded.lines() else emptyList()
@@ -1905,7 +1910,7 @@ class CompareViewModel : ViewModel() {
                     val srcBytes = getFileBytes(isSource = true, origCleanPath) ?: ByteArray(0)
                     if (srcBytes.isNotEmpty()) {
                         if (origCleanPath.lowercase().endsWith(".xml") && AxmlDecoder.isBinaryXml(srcBytes)) {
-                            AxmlDecoder.decode(srcBytes).lines()
+                            AxmlDecoder.decode(srcBytes, true).lines()
                         } else {
                             String(srcBytes, Charsets.UTF_8).lines()
                         }
@@ -1956,7 +1961,7 @@ class CompareViewModel : ViewModel() {
                     val modBytes = getFileBytes(isSource = false, cleanPath) ?: ByteArray(0)
                     if (modBytes.isNotEmpty()) {
                         if (cleanPath.lowercase().endsWith(".xml") && AxmlDecoder.isBinaryXml(modBytes)) {
-                            AxmlDecoder.decode(modBytes).lines()
+                            AxmlDecoder.decode(modBytes, false).lines()
                         } else {
                             String(modBytes, Charsets.UTF_8).lines()
                         }
@@ -2016,7 +2021,7 @@ class CompareViewModel : ViewModel() {
 
                 var srcLines = if (srcBytes.isNotEmpty()) {
                     if (origCleanPath.lowercase().endsWith(".xml") && AxmlDecoder.isBinaryXml(srcBytes)) {
-                        AxmlDecoder.decode(srcBytes).lines()
+                        AxmlDecoder.decode(srcBytes, true).lines()
                     } else {
                         String(srcBytes, Charsets.UTF_8).lines()
                     }
@@ -2024,7 +2029,7 @@ class CompareViewModel : ViewModel() {
 
                 var modLines = if (modBytes.isNotEmpty()) {
                     if (cleanPath.lowercase().endsWith(".xml") && AxmlDecoder.isBinaryXml(modBytes)) {
-                        AxmlDecoder.decode(modBytes).lines()
+                        AxmlDecoder.decode(modBytes, false).lines()
                     } else {
                         String(modBytes, Charsets.UTF_8).lines()
                     }
@@ -2176,14 +2181,14 @@ class CompareViewModel : ViewModel() {
                             val modBytes = getFileBytes(isSource = false, modCleanPath) ?: ByteArray(0)
                             var srcLines = if (srcBytes.isNotEmpty()) {
                                 if (srcCleanPath.lowercase().endsWith(".xml") && AxmlDecoder.isBinaryXml(srcBytes)) {
-                                    AxmlDecoder.decode(srcBytes).lines()
+                                    AxmlDecoder.decode(srcBytes, true).lines()
                                 } else {
                                     String(srcBytes, Charsets.UTF_8).lines()
                                 }
                             } else emptyList()
                             var modLines = if (modBytes.isNotEmpty()) {
                                 if (modCleanPath.lowercase().endsWith(".xml") && AxmlDecoder.isBinaryXml(modBytes)) {
-                                    AxmlDecoder.decode(modBytes).lines()
+                                    AxmlDecoder.decode(modBytes, false).lines()
                                 } else {
                                     String(modBytes, Charsets.UTF_8).lines()
                                 }
@@ -2304,14 +2309,14 @@ class CompareViewModel : ViewModel() {
                             val modBytes = getFileBytes(isSource = false, modCleanPath) ?: ByteArray(0)
                             var srcLines = if (srcBytes.isNotEmpty()) {
                                 if (srcCleanPath.lowercase().endsWith(".xml") && AxmlDecoder.isBinaryXml(srcBytes)) {
-                                    AxmlDecoder.decode(srcBytes).lines()
+                                    AxmlDecoder.decode(srcBytes, true).lines()
                                 } else {
                                     String(srcBytes, Charsets.UTF_8).lines()
                                 }
                             } else emptyList()
                             var modLines = if (modBytes.isNotEmpty()) {
                                 if (modCleanPath.lowercase().endsWith(".xml") && AxmlDecoder.isBinaryXml(modBytes)) {
-                                    AxmlDecoder.decode(modBytes).lines()
+                                    AxmlDecoder.decode(modBytes, false).lines()
                                 } else {
                                     String(modBytes, Charsets.UTF_8).lines()
                                 }

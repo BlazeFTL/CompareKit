@@ -1521,8 +1521,9 @@ fun CompareListScreen(
                                     } else {
                                         file.status == statusFilter
                                     }
-                                    val isIgnored = ignorePatterns.any { pattern ->
-                                        file.relativePath.lowercase().contains(pattern)
+                                    val isIgnored = ignorePatterns.isNotEmpty() && run {
+                                        val lowerPath = file.relativePath.lowercase()
+                                        ignorePatterns.any { pattern -> lowerPath.contains(pattern) }
                                     }
                                     matchQuery && matchStatus && !isIgnored
                                 }
@@ -2574,13 +2575,18 @@ private fun computeFileDiffStats(item: FileCompareStatus): DiffStats {
         FileStatus.UNCHANGED -> DiffStats(addedPct = 0, deletedPct = 0, unchangedPct = 100)
         FileStatus.MOVED -> DiffStats(addedPct = 0, deletedPct = 0, unchangedPct = 100)
         FileStatus.MODIFIED -> {
-            val delta = item.sizeModified - item.sizeOriginal
-            if (delta > 0) {
-                DiffStats(addedPct = 60, deletedPct = 15, unchangedPct = 25)
-            } else if (delta < 0) {
-                DiffStats(addedPct = 15, deletedPct = 60, unchangedPct = 25)
+            // Real numbers only (derived from the file sizes). The old code showed made-up
+            // "+60% / -15%" values. Same size but different content => neutral bar, no percentages.
+            val orig = item.sizeOriginal
+            val mod = item.sizeModified
+            if (mod > orig && mod > 0) {
+                val added = (((mod - orig) * 100) / mod).toInt().coerceIn(1, 99)
+                DiffStats(addedPct = added, deletedPct = 0, unchangedPct = 100 - added)
+            } else if (mod < orig && orig > 0) {
+                val deleted = (((orig - mod) * 100) / orig).toInt().coerceIn(1, 99)
+                DiffStats(addedPct = 0, deletedPct = deleted, unchangedPct = 100 - deleted)
             } else {
-                DiffStats(addedPct = 40, deletedPct = 40, unchangedPct = 20)
+                DiffStats(addedPct = 0, deletedPct = 0, unchangedPct = 100)
             }
         }
     }
